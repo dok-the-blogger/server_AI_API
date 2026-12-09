@@ -236,6 +236,49 @@ class FlexFlowTests(unittest.TestCase):
                 with self.assertRaises(LedgerError):
                     ledger.settle_usage_limit(job_id, tampered)
 
+    @unittest.skipUnless(importlib.util.find_spec("openai"), "isolated SDK not installed")
+    def test_creation_quota_rejection_releases_only_with_the_specific_provider_code(self):
+        import httpx2
+        from openai import RateLimitError
+        for code, definitive in (("insufficient_quota", True), ("rate_limit_exceeded", False)):
+            with self.subTest(code=code):
+                self.setUp()
+                err = RateLimitError("refused", body={"error": {"code": code}},
+                    response=httpx2.Response(429, request=httpx2.Request("POST", "https://api.openai.com/v1/agents/sessions")))
+                job = self.submit().json()["job_id"]
+                with patch.object(self.sessions, "create", side_effect=err) as create:
+                    execute_job(self.cfg, self.controller.ledger, job, client_factory=self.factory)
+                create.assert_called_once()
+                status = self.controller.status(job, proof=True)
+                self.assertIsNone(status["receipt"].get("session_id"))
+                self.assertEqual(status["receipt"]["submission_attempts"], 1)
+                self.assertEqual(status["failure_phase"] == "usage_limit_exceeded", definitive)
+                self.assertEqual(bool(self.controller.ledger.list_unresolved()), not definitive)
+                if definitive:
+                    self.assertEqual(status["receipt"]["phase"], "quota_rejected")
+                    self.assertEqual(status["receipt"]["failure_code"], code)
+                    self.assertEqual(self.submit().json()["job_id"], job)
+                    new = self.submit({**self.body, "request_id": str(uuid.uuid4())}).json()
+                    self.assertEqual(new["selected_count"], 1)
+                    completed = execute_job(self.cfg, self.controller.ledger, new["job_id"], client_factory=self.factory)
+                    self.assertEqual(completed["status"], "completed")
+                    state = self.controller.ledger.get_job(job)["receipt"]
+                    for invalid in ({"session_id": "other"}, {"create_accepted": True}, {"observer_error": {}},
+                                    {"failure_code": "rate_limit_exceeded"}, {"submission_attempts": 2}):
+                        with self.assertRaises(LedgerError):
+                            self.controller.ledger.settle_usage_limit(job, {**state, **invalid})
+
+    def test_accepted_quota_alias_preserves_the_provider_code(self):
+        self.sessions.status = "failed"
+        job = self.submit().json()["job_id"]
+        refused = {**turn("failed"), "error": {"code": "credit_balance_exhausted"}}
+        with patch.object(self.sessions.turns, "retrieve", return_value=refused):
+            execute_job(self.cfg, self.controller.ledger, job, client_factory=self.factory)
+        status = self.controller.status(job, proof=True)
+        self.assertEqual(status["failure_phase"], "usage_limit_exceeded")
+        self.assertEqual(status["receipt"]["failure_code"], "credit_balance_exhausted")
+        self.assertEqual(self.controller.ledger.list_unresolved(), [])
+
     def test_unverified_terminal_failure_keeps_queue_blocked(self):
         for mode in ("running", "other_code", "wrong_turn", "wrong_session", "subagent",
                      "wrong_session_response", "required_action", "get_timeout", "default_tier"):

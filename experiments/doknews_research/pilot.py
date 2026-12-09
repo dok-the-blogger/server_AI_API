@@ -21,8 +21,10 @@ import uuid
 
 if __package__:
     from . import context as research_context
+    from .quota_errors import QUOTA_CODES
 else:
     import context as research_context
+    from quota_errors import QUOTA_CODES
 
 
 BASE = Path(__file__).resolve().parent
@@ -628,7 +630,7 @@ def summarize_search(items: list, turn_id: str, radar_url_hashes: list | None) -
 def recover(client, run_dir: Path):
     """One read-only reconciliation. Does not reconnect a stream or submit any input."""
     state = receipt(run_dir)
-    if state["phase"] in {"prepared", "creation_rejected", "capacity_unavailable"} or state.get("session_deleted"):
+    if state["phase"] in {"prepared", "creation_rejected", "capacity_unavailable", "quota_rejected"} or state.get("session_deleted"):
         return state
     session_id = state.get("session_id")
     if not session_id:
@@ -695,7 +697,7 @@ def recover(client, run_dir: Path):
             "session_id": session_id, "turn_id": turn_id,
             "status": phase, "failure_code": state["failure_code"],
         })
-    if (phase == "failed" and state.get("failure_code") == "usage_limit_exceeded"
+    if (phase == "failed" and state.get("failure_code") in QUOTA_CODES
             and state.get("create_accepted") is True and state.get("submission_attempts") == 1
             and not state.get("requires_action") and state.get("result_status") is None
             and not state.get("dossier_file") and not state.get("dossier_sha256")):
@@ -823,8 +825,13 @@ def run(client, run_dir: Path, max_seconds: int = 900, project_limit_confirmed: 
             and diagnostic.get("error", {}).get("code") == "resource_unavailable")
         changes = {"observer_error": diagnostic, "api_stage": api_stage,
                    "create_accepted": create_accepted}
+        code = (diagnostic.get("error") or {}).get("code")
+        quota_rejected = (api_stage == "create_request" and not create_accepted and not current.get("session_id")
+                         and is_http_status(exc, 429) and diagnostic.get("http_status") == 429 and code in QUOTA_CODES)
         if capacity_rejected:
             changes.update(phase="capacity_unavailable", failure_code="resource_unavailable")
+        elif quota_rejected:
+            changes.update(phase="quota_rejected", failure_code=code)
         elif rejected:
             changes["phase"] = "creation_rejected"
         elif not current.get("session_id"):
@@ -850,6 +857,8 @@ def run(client, run_dir: Path, max_seconds: int = 900, project_limit_confirmed: 
                       else "The receipt diagnostic could not be saved.")
         if capacity_rejected:
             message = "Flex capacity is unavailable; this session creation was rejected."
+        elif quota_rejected:
+            message = "The provider rejected session creation because of a quota limit."
         elif rejected:
             message = "The API rejected session creation (HTTP 400)."
         elif api_stage == "create_request":
@@ -926,7 +935,7 @@ def main(argv=None) -> int:
                 else:
                     result = recover(client, args.run_dir)
             print(json.dumps(result, ensure_ascii=False, indent=2))
-            if result.get("phase") in {"failed", "cancelled", "creation_unknown", "creation_rejected"} or result.get("result_status") == "missing_final":
+            if result.get("phase") in {"failed", "cancelled", "creation_unknown", "creation_rejected", "quota_rejected"} or result.get("result_status") == "missing_final":
                 return 2
         return 0
     except PilotError as exc:

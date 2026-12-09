@@ -18,6 +18,11 @@ import sqlite3
 import uuid
 
 if __package__:
+    from .quota_errors import QUOTA_CODES, verified_create_refusal
+else:
+    from quota_errors import QUOTA_CODES, verified_create_refusal
+
+if __package__:
     from .snapshot_schema import SHA256, SnapshotShapeError, validate_snapshot_shape
 else:
     from snapshot_schema import SHA256, SnapshotShapeError, validate_snapshot_shape
@@ -473,12 +478,14 @@ class Ledger:
         return self._settle_root_turn(job_id, state, "cancelled")
 
     def settle_usage_limit(self, job_id: str, state: dict) -> dict:
-        """Release the exact accepted turn after its verified terminal quota refusal."""
+        """Settle a definitive refusal before creation or on the exact accepted root turn."""
+        if verified_create_refusal(state):
+            return self._settle_root_turn(job_id, state, "usage_limit_exceeded")
         proof = state.get("terminal_usage_limit_proof")
         if (not isinstance(proof, dict) or proof.get("source") != "root_turn_retrieve"
                 or not proof.get("verified_at") or proof.get("status") != "failed"
-                or proof.get("failure_code") != "usage_limit_exceeded"
-                or state.get("phase") != "failed" or state.get("failure_code") != "usage_limit_exceeded"
+                or state.get("failure_code") not in QUOTA_CODES or proof.get("failure_code") != state.get("failure_code")
+                or state.get("phase") != "failed"
                 or not state.get("session_id") or not state.get("turn_id")
                 or any(proof.get(k) != state[k] for k in ("session_id", "turn_id"))
                 or state.get("create_accepted") is not True or state.get("submission_attempts") != 1
@@ -492,7 +499,7 @@ class Ledger:
             job = self._get(db, job_id)
             previous = job["receipt"] or {}
             if (not job["run_id"] or state.get("run_id") != job["run_id"]
-                    or any(previous.get(k) not in (None, state[k]) for k in ("session_id", "turn_id"))
+                    or any(previous.get(k) not in (None, state.get(k)) for k in ("session_id", "turn_id"))
                     or job["status"] not in ("running", "unknown", "failed")
                     or job["failure_phase"] == "capacity_unavailable" or job["dossier_sha256"]):
                 raise LedgerError("Terminal receipt does not match an unfinished bound job.")
