@@ -194,6 +194,48 @@ class FlexFlowTests(unittest.TestCase):
         with self.assertRaises(LedgerError):
             self.controller.ledger.defer_capacity(job["job_id"], state)
 
+    def test_old_usage_limit_job_requires_fresh_get_then_releases_without_another_submission(self):
+        self.sessions.status = "failed"
+        job_id = self.submit().json()["job_id"]
+        ledger = self.controller.ledger
+        failed = execute_job(self.cfg, ledger, job_id, client_factory=self.factory)
+        run_dir = self.cfg.state_dir / "runs" / job_id / "pilot"
+        pilot.update_receipt(run_dir, failure_code="usage_limit_exceeded")
+        # An old database and an event/receipt label alone are insufficient.
+        with sqlite3.connect(self.cfg.db_path) as db:
+            db.execute("DROP INDEX one_unresolved_consumer")
+            db.execute("ALTER TABLE jobs DROP COLUMN usage_limit_verified")
+            db.execute("UPDATE jobs SET failure_phase='usage_limit_exceeded' WHERE job_id=?", (job_id,))
+            db.execute("PRAGMA user_version=4")
+        ledger = Ledger(self.cfg.db_path)
+        self.assertEqual(ledger.blocking_job_id(failed["consumer"]), job_id)
+        self.assertEqual(self.controller.status(job_id)["failure_phase"], "failed")
+        with self.assertRaises(LedgerError):
+            ledger.settle_usage_limit(job_id, pilot.receipt(run_dir))
+        with patch.object(self.sessions.turns, "retrieve", side_effect=TimeoutError()):
+            reconcile_job(self.cfg, ledger, failed, client_factory=self.factory)
+        self.assertEqual(ledger.blocking_job_id(failed["consumer"]), job_id)
+        refused = {**turn("failed"), "error": {"code": "usage_limit_exceeded"}, "usage": None}
+        with patch.object(self.sessions.turns, "retrieve", return_value=refused) as get:
+            settled = reconcile_job(self.cfg, ledger, failed, client_factory=self.factory)
+            self.assertEqual(reconcile_job(self.cfg, ledger, settled, client_factory=self.factory), settled)
+            get.assert_called_once()
+        self.assertEqual(settled["usage_limit_verified"], 1)
+        self.assertEqual(ledger.list_unresolved(), [])
+        self.assertEqual(self.controller.status(job_id)["failure_phase"], "usage_limit_exceeded")
+        self.assertEqual(self.controller.status(job_id)["receipt"]["phase"], "failed")
+        self.assertEqual(self.submit().json()["job_id"], job_id)
+        self.assertEqual(self.submit({**self.body, "request_id": str(uuid.uuid4())}).json()["selected_count"], 1)
+        self.assertEqual((self.sessions.creates, self.sessions.cancels, self.sessions.deletes), (1, 0, 0))
+        self.assertEqual(ledger.fail(job_id, "unknown", "late observer"), settled)
+        for field, value in (("status", "in_progress"), ("turn_id", "wrong"), ("session_id", "wrong"),
+                             ("source", "stream_event"), ("failure_code", "other"), ("verified_at", None)):
+            with self.subTest(field=field):
+                tampered = deepcopy(pilot.receipt(run_dir))
+                tampered["terminal_usage_limit_proof"][field] = value
+                with self.assertRaises(LedgerError):
+                    ledger.settle_usage_limit(job_id, tampered)
+
     def test_unverified_terminal_failure_keeps_queue_blocked(self):
         for mode in ("running", "other_code", "wrong_turn", "wrong_session", "subagent",
                      "wrong_session_response", "required_action", "get_timeout", "default_tier"):
@@ -235,7 +277,7 @@ class FlexFlowTests(unittest.TestCase):
         self.assertEqual(reopened.get_job(job["job_id"])["status"], "queued")
         self.assertEqual(reopened.plan("doknews-api-hourly", self.snapshot)["blocked_job_id"], job["job_id"])
         with sqlite3.connect(self.cfg.db_path) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
 
     def test_unrecognized_or_mismatched_tier_fails_before_submission(self):
         source = self.root / "snapshot.json"

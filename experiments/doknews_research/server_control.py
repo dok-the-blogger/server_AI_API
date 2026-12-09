@@ -94,7 +94,14 @@ class Controller:
     def public_job(self, job: dict) -> dict:
         result = {"schema_version": 1, **{key: job[key] for key in PUBLIC_JOB_FIELDS if key in job}}
         result.setdefault("updated_at", result.get("created_at"))
-        state = self._receipt(job) if job.get("job_id") else None
+        if job.get("usage_limit_verified"):
+            # Serve the exact committed observation, also after the run directory is archived.
+            state = job["receipt"]
+        else:
+            state = self._receipt(job) if job.get("job_id") else None
+            # Earlier versions accepted arbitrary local failure labels.
+            if result.get("failure_phase") == "usage_limit_exceeded":
+                result["failure_phase"] = "failed"
         result["new_research_submitted"] = bool(state and state.get("submission_attempts", 0) > 0)
         if state is not None:
             result["receipt"] = {key: state[key] for key in RECEIPT_FIELDS if key in state}

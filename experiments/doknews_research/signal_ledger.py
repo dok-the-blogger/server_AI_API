@@ -30,6 +30,7 @@ UNRESOLVED = ("queued", "running", "unknown", "failed")
 BLOCKING_SQL = """(status IN ('queued','running','unknown') OR
     (status = 'failed' AND COALESCE(failure_phase, '') != 'capacity_unavailable'
      AND NOT (COALESCE(failure_phase, '') = 'cancelled' AND cancel_verified = 1)
+     AND NOT (COALESCE(failure_phase, '') = 'usage_limit_exceeded' AND usage_limit_verified = 1)
      AND NOT (COALESCE(failure_phase, '') = 'preflight_failed'
               AND run_id IS NULL AND receipt_json IS NULL)))"""
 FINISHABLE = ("running", "unknown", "failed", "completed")
@@ -132,7 +133,7 @@ class Ledger:
             raise LedgerError("Cannot create or protect the research ledger.") from exc
         with self._connect(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4):
+            if version not in (0, 1, 2, 3, 4, 5):
                 raise LedgerError("Unsupported research ledger schema.")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 job_id TEXT PRIMARY KEY, consumer TEXT NOT NULL,
@@ -148,6 +149,10 @@ class Ledger:
                 if "cancel_verified" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
                     db.execute("ALTER TABLE jobs ADD COLUMN cancel_verified INTEGER NOT NULL "
                                "DEFAULT 0 CHECK(cancel_verified IN (0,1))")
+            if version < 5:
+                if "usage_limit_verified" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
+                    db.execute("ALTER TABLE jobs ADD COLUMN usage_limit_verified INTEGER NOT NULL "
+                               "DEFAULT 0 CHECK(usage_limit_verified IN (0,1))")
                 db.execute("DROP INDEX IF EXISTS one_unresolved_consumer")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_unresolved_consumer "
                        "ON jobs(consumer) WHERE " + BLOCKING_SQL)
@@ -160,7 +165,7 @@ class Ledger:
                 fingerprint TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(job_id),
                 researched_at TEXT NOT NULL,
                 PRIMARY KEY(consumer, signal_id, version, fingerprint))""")
-            db.execute("PRAGMA user_version = 4")
+            db.execute("PRAGMA user_version = 5")
 
     @contextmanager
     def _connect(self, write=False):
@@ -375,7 +380,7 @@ class Ledger:
         path = Path(dossier_path).absolute()
         with self._connect(write=True) as db:
             job = self._get(db, job_id)
-            if job["status"] not in FINISHABLE or job["cancel_verified"]:
+            if job["status"] not in FINISHABLE or job["cancel_verified"] or job["usage_limit_verified"]:
                 raise LedgerError("Research job has not been claimed.")
             if not job["run_id"] or receipt.get("run_id") != job["run_id"]:
                 raise LedgerError("Run receipt does not match the research job's bound run.")
@@ -446,7 +451,7 @@ class Ledger:
                 raise LedgerError("Capacity receipt does not match its job.")
             if job["status"] == "failed" and job.get("failure_phase") == "capacity_unavailable":
                 return job
-            if job["status"] not in ("running", "unknown", "failed") or job["cancel_verified"]:
+            if job["status"] not in ("running", "unknown", "failed") or job["cancel_verified"] or job["usage_limit_verified"]:
                 raise LedgerError("Only a claimed, unfinished job can be deferred.")
             db.execute("""UPDATE jobs SET status = 'failed', receipt_json = ?,
                 failure_phase = 'capacity_unavailable', failure_message = ?, updated_at = ?
@@ -465,6 +470,24 @@ class Ledger:
                 or state.get("requires_action") is not False or state.get("result_status") is not None
                 or state.get("dossier_file") or state.get("dossier_sha256")):
             raise LedgerError("Cancellation requires a verified terminal root turn without a dossier.")
+        return self._settle_root_turn(job_id, state, "cancelled")
+
+    def settle_usage_limit(self, job_id: str, state: dict) -> dict:
+        """Release the exact accepted turn after its verified terminal quota refusal."""
+        proof = state.get("terminal_usage_limit_proof")
+        if (not isinstance(proof, dict) or proof.get("source") != "root_turn_retrieve"
+                or not proof.get("verified_at") or proof.get("status") != "failed"
+                or proof.get("failure_code") != "usage_limit_exceeded"
+                or state.get("phase") != "failed" or state.get("failure_code") != "usage_limit_exceeded"
+                or not state.get("session_id") or not state.get("turn_id")
+                or any(proof.get(k) != state[k] for k in ("session_id", "turn_id"))
+                or state.get("create_accepted") is not True or state.get("submission_attempts") != 1
+                or state.get("requires_action") is not False or state.get("result_status") is not None
+                or state.get("dossier_file") or state.get("dossier_sha256")):
+            raise LedgerError("Usage limit closure requires a verified failed root turn without a dossier.")
+        return self._settle_root_turn(job_id, state, "usage_limit_exceeded")
+
+    def _settle_root_turn(self, job_id: str, state: dict, phase: str) -> dict:
         with self._connect(write=True) as db:
             job = self._get(db, job_id)
             previous = job["receipt"] or {}
@@ -472,12 +495,15 @@ class Ledger:
                     or any(previous.get(k) not in (None, state[k]) for k in ("session_id", "turn_id"))
                     or job["status"] not in ("running", "unknown", "failed")
                     or job["failure_phase"] == "capacity_unavailable" or job["dossier_sha256"]):
-                raise LedgerError("Cancellation receipt does not match an unfinished bound job.")
-            if job["cancel_verified"]:
+                raise LedgerError("Terminal receipt does not match an unfinished bound job.")
+            if job["cancel_verified"] or job["usage_limit_verified"]:
+                if job["failure_phase"] != phase:
+                    raise LedgerError("Conflicting previously verified terminal outcome.")
                 return job
-            db.execute("""UPDATE jobs SET status = 'failed', failure_phase = 'cancelled',
-                cancel_verified = 1, receipt_json = ?, failure_message = ?, updated_at = ?
-                WHERE job_id = ?""", (_json(state), FAILURE_MESSAGE, _now(), job_id))
+            db.execute("""UPDATE jobs SET status = 'failed', failure_phase = ?, cancel_verified = ?,
+                usage_limit_verified = ?, receipt_json = ?, failure_message = ?, updated_at = ?
+                WHERE job_id = ?""", (phase, int(phase == "cancelled"), int(phase == "usage_limit_exceeded"),
+                                     _json(state), FAILURE_MESSAGE, _now(), job_id))
             return self._get(db, job_id)
 
     def fail(self, job_id: str, phase: str, message: str) -> dict:
@@ -489,12 +515,12 @@ class Ledger:
         """
         if not isinstance(phase, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", phase):
             raise LedgerError("Invalid research failure phase.")
-        if phase == "capacity_unavailable":
-            raise LedgerError("Use checked capacity deferral, not an unverified failure label.")
+        if phase in ("capacity_unavailable", "usage_limit_exceeded"):
+            raise LedgerError("Use a checked terminal receipt for this failure label.")
         status = "unknown" if phase in ("unknown", "creation_unknown", "submitting", "submission_unknown") else "failed"
         with self._connect(write=True) as db:
             job = self._get(db, job_id)
-            if job["cancel_verified"]:
+            if job["cancel_verified"] or job["usage_limit_verified"]:
                 return job
             if job["status"] == "completed":
                 raise LedgerError("A completed research job cannot be changed to failed.")

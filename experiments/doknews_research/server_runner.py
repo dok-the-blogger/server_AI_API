@@ -139,6 +139,8 @@ def settle_without_dossier(ledger, job_id, state):
         return ledger.defer_capacity(job_id, state)
     if state.get("phase") == "cancelled" and state.get("cancel_confirmed") is True:
         return ledger.settle_cancelled(job_id, state)
+    if state.get("phase") == "failed" and state.get("terminal_usage_limit_proof"):
+        return ledger.settle_usage_limit(job_id, state)
     return None
 
 
