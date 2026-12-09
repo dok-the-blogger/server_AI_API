@@ -695,6 +695,15 @@ def recover(client, run_dir: Path):
             "session_id": session_id, "turn_id": turn_id,
             "status": phase, "failure_code": state["failure_code"],
         })
+    if (phase == "failed" and state.get("failure_code") == "usage_limit_exceeded"
+            and state.get("create_accepted") is True and state.get("submission_attempts") == 1
+            and not state.get("requires_action") and state.get("result_status") is None
+            and not state.get("dossier_file") and not state.get("dossier_sha256")):
+        return update_receipt(run_dir, terminal_usage_limit_proof={
+            "source": "root_turn_retrieve", "verified_at": now(),
+            "session_id": session_id, "turn_id": turn_id,
+            "status": phase, "failure_code": state["failure_code"],
+        })
     if phase != "completed":
         return state
     items = list(fetch_pages(sessions.turns.items.list, session_id=session_id,
