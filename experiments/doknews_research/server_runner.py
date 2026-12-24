@@ -20,11 +20,12 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pilot
     import launcher
+    import responses_worker
     from server_config import (EDITOR, ResearchError, ServerConfig, ensure_state, json_bytes,
                                load_config, read_private_json, utc_now, validate_snapshot)
     from signal_ledger import Ledger, LedgerError
 else:
-    from . import pilot, launcher
+    from . import pilot, launcher, responses_worker
     from .server_config import (EDITOR, ResearchError, ServerConfig, ensure_state, json_bytes,
                                 load_config, read_private_json, utc_now, validate_snapshot)
     from .signal_ledger import Ledger, LedgerError
@@ -136,6 +137,8 @@ def completed(state: dict) -> bool:
 
 
 def settle_without_dossier(ledger, job_id, state):
+    if state.get("phase") == "response_terminal":
+        return ledger.settle_response(job_id, state)
     if state.get("phase") == "capacity_unavailable":
         return ledger.defer_capacity(job_id, state)
     if state.get("phase") == "cancelled" and state.get("cancel_confirmed") is True:
@@ -170,8 +173,11 @@ def execute_job(cfg: ServerConfig, ledger: Ledger, job_id: str, *, client_factor
         launcher.preflight(run_dir, "run", max_snapshot_hours=cfg.max_snapshot_hours)
         factory = client_factory or pilot.client_for_run
         with factory(run_dir) as client:
-            state = pilot.run(client, run_dir, max_seconds=(
-                cfg.flex_max_seconds if cfg.service_tier == "flex" else cfg.max_seconds))
+            if job.get("transport", "agents") == "responses":
+                state = responses_worker.run(client, run_dir, cfg.max_seconds, job["selected_count"])
+            else:
+                state = pilot.run(client, run_dir, max_seconds=(
+                    cfg.flex_max_seconds if cfg.service_tier == "flex" else cfg.max_seconds))
         if completed(state):
             return ledger.finish(job_id, state, run_dir / "dossier.md")
         settled = settle_without_dossier(ledger, job_id, state)
@@ -209,6 +215,14 @@ def reconcile_job(cfg: ServerConfig, ledger: Ledger, job: dict, *, client_factor
         settled = settle_without_dossier(ledger, job["job_id"], state)
         if settled is not None:
             return settled
+        if job.get("transport") == "responses":
+            if not state.get("response_id"):
+                return job
+            with (client_factory or pilot.client_for_run)(run_dir) as client:
+                state = responses_worker.recover(client, run_dir)
+            if completed(state):
+                return ledger.finish(job["job_id"], state, run_dir / "dossier.md")
+            return settle_without_dossier(ledger, job["job_id"], state) or job
         if not state.get("session_id") or state.get("session_deleted"):
             return job
         factory = client_factory or pilot.client_for_run
@@ -310,7 +324,9 @@ def observe_job(cfg, job, result, elapsed):
         return
     route = cfg.route(EDITOR, recorded_model=job["model"])
     emit_monitor("RESEARCH", job_id=job["job_id"], model=route.model, tier=route.service_tier,
-                 status=result["status"], elapsed_s=round(elapsed, 2))
+                 transport=job.get("transport", "agents"), status=result["status"],
+                 web_requests=(result.get("receipt") or {}).get("web_requests"),
+                 elapsed_s=round(elapsed, 2))
 
 
 def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
@@ -327,7 +343,7 @@ def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
             if watch:
                 route = cfg.route(EDITOR)
                 emit_monitor("ROUTE", consumer=EDITOR, model=route.model, tier=route.service_tier,
-                             reasoning=route.reasoning_effort)
+                             reasoning=route.reasoning_effort, transport=cfg.transport(EDITOR))
             while True:
                 if stop_requested.is_set():
                     raise KeyboardInterrupt()

@@ -7,7 +7,7 @@ so merely inspecting a queued job cannot submit it twice.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -34,6 +34,7 @@ UNRESOLVED = ("queued", "running", "unknown", "failed")
 # Keep the failed row and exact-request replay, but do not strand the consumer.
 BLOCKING_SQL = """(status IN ('queued','running','unknown') OR
     (status = 'failed' AND COALESCE(failure_phase, '') != 'capacity_unavailable'
+     AND response_settled = 0
      AND NOT (COALESCE(failure_phase, '') = 'cancelled' AND cancel_verified = 1)
      AND NOT (COALESCE(failure_phase, '') = 'usage_limit_exceeded' AND usage_limit_verified = 1)
      AND NOT (COALESCE(failure_phase, '') = 'preflight_failed'
@@ -138,7 +139,7 @@ class Ledger:
             raise LedgerError("Cannot create or protect the research ledger.") from exc
         with self._connect(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5):
+            if version not in (0, 1, 2, 3, 4, 5, 6):
                 raise LedgerError("Unsupported research ledger schema.")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 job_id TEXT PRIMARY KEY, consumer TEXT NOT NULL,
@@ -159,6 +160,11 @@ class Ledger:
                     db.execute("ALTER TABLE jobs ADD COLUMN usage_limit_verified INTEGER NOT NULL "
                                "DEFAULT 0 CHECK(usage_limit_verified IN (0,1))")
                 db.execute("DROP INDEX IF EXISTS one_unresolved_consumer")
+            if version < 6:
+                if "response_settled" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
+                    db.execute("ALTER TABLE jobs ADD COLUMN response_settled INTEGER NOT NULL "
+                               "DEFAULT 0 CHECK(response_settled IN (0,1))")
+                db.execute("DROP INDEX IF EXISTS one_unresolved_consumer")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_unresolved_consumer "
                        "ON jobs(consumer) WHERE " + BLOCKING_SQL)
             db.execute("""CREATE TABLE IF NOT EXISTS requests (
@@ -170,7 +176,7 @@ class Ledger:
                 fingerprint TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(job_id),
                 researched_at TEXT NOT NULL,
                 PRIMARY KEY(consumer, signal_id, version, fingerprint))""")
-            db.execute("PRAGMA user_version = 5")
+            db.execute("PRAGMA user_version = 6")
 
     @contextmanager
     def _connect(self, write=False):
@@ -320,10 +326,12 @@ class Ledger:
             return self._replay(db, consumer, request_id, payload_sha256)
 
     def enqueue(self, consumer: str, request_id: str, snapshot: dict,
-                model: str, limit: int = 3) -> dict:
+                model: str, limit: int = 3, *, transport="agents", transaction=None) -> dict:
         _name(request_id, "Invalid research request identifier.")
         frozen, identities, payload_sha256 = _payload_identity(consumer, snapshot, model, limit)
-        with self._connect(write=True) as db:
+        if transport not in ("responses", "agents"):
+            raise LedgerError("Unknown transport.")
+        with (self._connect(write=True) if transaction is None else nullcontext(transaction)) as db:
             old = self._replay(db, consumer, request_id, payload_sha256)
             if old is not None:
                 return old
@@ -332,6 +340,7 @@ class Ledger:
                 raise LedgerBusy(plan["blocked_job_id"])
             counts = {key: plan[key] for key in ("selected_count", "pending_count", "pending_remaining",
                                                 "total_count", "researched_count", "coverage", "input_coverage")}
+            counts["transport"] = transport
             created = _now()
             if not plan["selected_count"]:
                 result = {"job_id": None, "status": "no_signals", "consumer": consumer,
@@ -385,7 +394,7 @@ class Ledger:
         path = Path(dossier_path).absolute()
         with self._connect(write=True) as db:
             job = self._get(db, job_id)
-            if job["status"] not in FINISHABLE or job["cancel_verified"] or job["usage_limit_verified"]:
+            if job["status"] not in FINISHABLE or job["response_settled"] or job["cancel_verified"] or job["usage_limit_verified"]:
                 raise LedgerError("Research job has not been claimed.")
             if not job["run_id"] or receipt.get("run_id") != job["run_id"]:
                 raise LedgerError("Run receipt does not match the research job's bound run.")
@@ -477,6 +486,39 @@ class Ledger:
             raise LedgerError("Cancellation requires a verified terminal root turn without a dossier.")
         return self._settle_root_turn(job_id, state, "cancelled")
 
+    def settle_response(self, job_id, state):
+        """Only a definite refusal or a matching terminal response can release the slot."""
+        proof = state.get("response_proof") or {}
+        refused = (state.get("create_accepted") is False and not state.get("response_id")
+                   and proof.get("source") == "create_rejected"
+                   and proof.get("http") in (400, 401, 403, 404, 422, 429))
+        terminal = (state.get("create_accepted") is True and state.get("response_id")
+                    and proof.get("source") == "responses"
+                    and proof.get("id") == state["response_id"]
+                    and proof.get("status") in ("failed", "incomplete", "cancelled", "completed"))
+        if (state.get("phase") != "response_terminal" or not (terminal or refused)
+                or state.get("transport") != "responses" or state.get("submission_attempts") != 1
+                or state.get("dossier_file") or state.get("dossier_sha256")
+                or not proof.get("observed_at") or proof.get("code") != state.get("failure_code")):
+            raise LedgerError("Missing terminal response proof.")
+        quota = (proof.get("code") in QUOTA_CODES and
+                 (proof.get("http") == 429 if refused else proof.get("status") == "failed"))
+        with self._connect(write=True) as db:
+            job = self._get(db, job_id)
+            if (job.get("transport") != "responses" or not job["run_id"]
+                    or state.get("run_id") != job["run_id"] or job["dossier_sha256"]
+                    or job["status"] not in ("running", "unknown", "failed") or job["cancel_verified"]):
+                raise LedgerError("Response not bound to unfinished job.")
+            if job["response_settled"]:
+                if job["receipt"] != state:
+                    raise LedgerError("Conflicting response.")
+                return job
+            db.execute("""UPDATE jobs SET status='failed', failure_phase=?, response_settled=1,
+                       usage_limit_verified=?, receipt_json=?, failure_message=?, updated_at=?
+                       WHERE job_id=?""", ("usage_limit_exceeded" if quota else "response_terminal",
+                                           int(quota), _json(state), FAILURE_MESSAGE, _now(), job_id))
+            return self._get(db, job_id)
+
     def settle_usage_limit(self, job_id: str, state: dict) -> dict:
         """Settle a definitive refusal before creation or on the exact accepted root turn."""
         if verified_create_refusal(state):
@@ -527,7 +569,7 @@ class Ledger:
         status = "unknown" if phase in ("unknown", "creation_unknown", "submitting", "submission_unknown") else "failed"
         with self._connect(write=True) as db:
             job = self._get(db, job_id)
-            if job["cancel_verified"] or job["usage_limit_verified"]:
+            if job["cancel_verified"] or job["usage_limit_verified"] or job["response_settled"]:
                 return job
             if job["status"] == "completed":
                 raise LedgerError("A completed research job cannot be changed to failed.")

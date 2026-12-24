@@ -1,0 +1,196 @@
+"""Offline end-to-end checks. Uses the same routed TestClient as the Agents fixtures."""
+from dataclasses import replace
+from uuid import uuid4
+import unittest
+from unittest.mock import patch
+
+import test_server as base
+from experiments.doknews_research import desk, server_runner as runner
+
+
+def identifier():
+    return str(uuid4())
+
+
+class Responses:
+    def __init__(self):
+        self.posts = 0
+        self.mode = "completed"
+
+    def create(self, **kwargs):
+        self.posts += 1
+        self.params = kwargs
+        if self.mode == "timeout":
+            raise TimeoutError()
+        if self.mode == "refused":
+            raise ValueError()
+        return self.record("queued" if self.mode == "interrupt" else self.mode)
+
+    def retrieve(self, rid):
+        if self.mode == "interrupt":
+            raise TimeoutError()
+        return self.record(self.mode)
+
+    def record(self, status):
+        return {"id": "resp_test", "status": status, "metadata": self.params["metadata"],
+                "model": "gpt-6-luna", "service_tier": "default",
+                "error": {"code": "insufficient_quota"} if status == "failed" else None,
+                "usage": {"input_tokens": 100, "output_tokens": 30, "total_tokens": 130,
+                          "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 2}},
+                "tool_usage": {"web_search": {"num_requests": 0}},
+                "output": [{"id": "ws_1", "type": "web_search_call", "action": {"type": "open_page"}},
+                           {"type": "message", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": "Проверка источника."}]}]}
+
+
+class DeskTests(unittest.TestCase):
+    submit = base.ServerFlowTests.submit
+    factory = base.ServerFlowTests.factory
+    heartbeat = base.ServerFlowTests.heartbeat
+
+    def setUp(self):
+        base.ServerFlowTests.setUp(self)
+        self.cfg = self.controller.config = replace(self.cfg, doknews_transport="responses")
+        self.r = self.client.responses = Responses()
+        self.key, self.owner = identifier(), identifier()
+        self.now = base.utc_now()
+        self.snapshot["radar_signals"][0]["editorial_event_key"] = "news"
+        self.ledger = self.controller.ledger
+
+    def cmd(self, op, topic="videogames", rid=None, **data):
+        payload = {"consumer": desk.DESK, "request_id": rid or identifier(),
+                   "snapshot": dict(schema_version=1, topic=topic, task_id=desk.TASKS[topic], op=op, **data)}
+        response = self.submit(payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["desk"]
+
+    def begin(self, topic="videogames", event="news", rid=None):
+        self.snapshot["task"]["topic"] = topic
+        self.snapshot["radar_signals"][0].update(editorial_event_key=event, signal_id=event)
+        return self.cmd("start", topic, rid, packet=self.snapshot, owner=self.owner, scheduled_for=self.now)
+
+    def execute(self, run):
+        return runner.execute_job(self.cfg, self.ledger, run["job_id"], client_factory=self.factory)
+
+    def test_snapshot_reservation_and_replay(self):
+        self.assertEqual(self.cmd("view", "anime")["transport"], "responses")
+        self.snapshot["radar_signals"][0]["version"] = 0
+        self.assertFalse(self.begin()["ok"])
+        self.assertEqual(self.cmd("view")["runs"], [])
+        self.snapshot["radar_signals"][0]["version"] = 1
+        first = self.begin(rid=self.key)
+        self.assertTrue(self.begin(rid=self.key)["replayed"])
+        self.assertEqual(self.begin(event="other", rid=self.key)["reason"], "request_conflict")
+        self.assertEqual(self.begin(event="other")["reason"], "slot_used")
+        self.assertEqual(self.begin("AI")["reason"], "event_taken")
+        self.assertEqual(self.begin("AI", "other")["reason"], "pending_shared_job")
+        self.assertEqual(self.cmd("view")["active_job"], first["run"]["job_id"])
+
+    def test_responses_and_backwards_switch(self):
+        run = self.begin()["run"]
+        self.cfg = self.controller.config = replace(self.cfg, doknews_transport="agents")
+        result = self.execute(run)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.r.posts, 1)
+        self.assertEqual(self.r.params["max_tool_calls"], 8)
+        self.assertIn("https://example.com/primary", self.r.params["input"])
+        self.assertIn("source_url", self.r.params["instructions"])
+        self.assertNotIn("environment", self.r.params)
+        self.assertEqual(self.controller.status(run["job_id"])["receipt"]["web_requests"], 0)
+        self.assertEqual(self.controller.result(run["job_id"])["dossier_markdown"], "Проверка источника.")
+        new = self.begin("AI", "another")["run"]
+        self.assertEqual(self.execute(new)["status"], "completed")
+        self.assertEqual(self.sessions.creates, 1)
+        self.assertEqual(self.r.posts, 1)
+
+    def test_resume_only_follows_persisted_id(self):
+        self.r.mode = "interrupt"
+        with patch.object(runner.responses_worker.time, "sleep"):
+            job = self.execute(self.begin()["run"])
+        self.assertNotEqual(job["status"], "completed")
+        self.r.mode = "completed"
+        result = runner.reconcile_job(self.cfg, self.ledger, job, client_factory=self.factory)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.r.posts, 1)
+
+    def test_ambiguous_create_does_not_retry_or_fallback(self):
+        self.r.mode = "timeout"
+        job = self.execute(self.begin()["run"])
+        self.assertEqual(job["status"], "unknown")
+        runner.reconcile_job(self.cfg, self.ledger, job, client_factory=self.factory)
+        self.assertEqual(self.r.posts, 1)
+        self.assertEqual(self.cmd("view")["route"], "server_api")
+        self.assertEqual(self.cmd("view")["active_job"], job["job_id"])
+
+    def test_verified_quota_switches_and_expires(self):
+        self.r.mode = "failed"
+        run = self.begin()["run"]
+        self.assertTrue(self.execute(run)["usage_limit_verified"])
+        self.assertEqual(self.cmd("get", run_id=run["run_id"])["run"]["stage"], "local")
+        self.assertEqual(self.begin("anime", "two")["run"]["route"], "chatgpt")
+        self.assertEqual(self.cmd("view")["route"], "chatgpt")
+        with self.ledger._connect(write=True) as db:
+            db.execute("UPDATE jobs SET updated_at='2026-01-01T00:00:00Z'")
+        self.assertEqual(self.cmd("view")["route"], "server_api")
+        self.assertEqual(self.r.posts, 1)
+
+    def test_non_quota_429_no_fallback(self):
+        self.r.mode = "refused"
+        with patch.object(runner.pilot, "safe_error", return_value={
+                "http_status": 429, "error": {"code": "rate_limit_exceeded"}}):
+            self.assertTrue(self.execute(self.begin()["run"])["response_settled"])
+        self.assertIsNone(self.cmd("view")["active_job"])
+        self.assertEqual(self.cmd("view")["route"], "server_api")
+
+    def test_create_quota_no_job_held(self):
+        self.r.mode = "refused"
+        with patch.object(runner.pilot, "safe_error", return_value={
+                "http_status": 429, "error": {"code": "insufficient_quota"}}):
+            self.assertTrue(self.execute(self.begin()["run"])["usage_limit_verified"])
+        self.assertIsNone(self.cmd("view")["active_job"])
+        self.assertEqual(self.cmd("view")["route"], "chatgpt")
+
+    def test_incomplete_is_not_a_dossier(self):
+        self.r.mode = "incomplete"
+        self.assertFalse(self.execute(self.begin()["run"])["dossier_sha256"])
+        self.assertIsNone(self.cmd("view")["active_job"])
+        self.assertEqual(self.cmd("view")["route"], "server_api")
+
+    def test_unknown_article_write_survives_new_owner_without_locking_newsroom(self):
+        run = self.begin()["run"]
+        self.execute(run)
+        rid = run["run_id"]
+        args = dict(owner=self.owner, run_id=rid)
+        operation = identifier()
+        payload = dict(title="Draft", body_text="Test", operation_id=operation, state="draft")
+        self.assertTrue(self.cmd("save", **args, rev=1, stage="draft_pending", payload=payload)["ok"])
+        self.assertFalse(self.cmd("save", **args, rev=1, stage="skipped", reason="stale")["ok"])
+        self.assertFalse(self.cmd("save", **args, rev=2, stage="ready")["ok"])
+        self.assertTrue(self.cmd("save", **args, rev=2, stage="draft_pending",
+                                 park=True, reason="inspect")["ok"])
+        self.assertTrue(self.begin("bio", "two")["ok"])
+        args["owner"] = identifier()
+        self.assertTrue(self.cmd("claim", **args, rev=3)["ok"])
+        self.assertEqual(self.cmd("get", run_id=rid)["run"]["data"]["pending"], payload)
+        self.assertFalse(self.cmd("get", "crypto", run_id=rid)["ok"])
+        self.assertTrue(self.cmd("save", **args, rev=4, stage="draft", operation_id=operation,
+                                 article_id="slug", short_id=1, version=1, verified_state="draft")["ok"])
+        target = dict(article_id="slug", expected_version=1, state="published", operation_id=identifier())
+        self.assertTrue(self.cmd("save", **args, rev=5, stage="publish_pending", payload=target)["ok"])
+        self.assertFalse(self.cmd("save", **args, rev=6, stage="published", operation_id=target["operation_id"],
+                                  article_id="foreign", short_id=1, version=2, verified_state="published")["ok"])
+        self.assertTrue(self.cmd("save", **args, rev=6, stage="published", operation_id=target["operation_id"],
+                                 article_id="slug", short_id=1, version=2, verified_state="published")["ok"])
+
+    def test_paired_dossier_and_separate_scans(self):
+        for topic in ("cinema", "media"):
+            self.assertTrue(self.cmd("watch", topic, scheduled_for=self.now, notes={"facts": []})["ok"])
+        run = self.begin("cinema")["run"]
+        self.execute(run)
+        self.snapshot["task"]["topic"] = "media"
+        self.snapshot["radar_signals"][0]["editorial_event_key"] = "separate"
+        other = self.cmd("start", "media", scheduled_for=self.now, packet=self.snapshot,
+                         reuse_from=run["run_id"], owner=self.owner, evidence="second source")
+        self.assertEqual(other["run"]["job_id"], run["job_id"])
+        self.assertEqual(other["run"]["route"], "paired_dossier")
+        self.assertEqual(self.r.posts, 1)
