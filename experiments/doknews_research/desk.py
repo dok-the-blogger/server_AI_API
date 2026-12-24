@@ -110,7 +110,10 @@ def read_run(db, rid, topic, now, full=False):
 
 def slot_for(cmd, now):
     slot = timestamp(cmd.get("scheduled_for"))
-    require(-120 <= (timestamp(now) - slot).total_seconds() <= 6 * 3600, "slot_outside_window")
+    # The scheduler can start five minutes early. Allow one more minute for
+    # clock skew, keeping ownership, deduplication and parity on scheduled_for.
+    age = timestamp(now) - slot
+    require(-timedelta(minutes=6) <= age <= timedelta(hours=6), "slot_outside_window")
     if cmd["topic"] == "cybersecurity":
         require((slot.hour + 3) % 2 == 0, "cybersecurity_not_scheduled")
     return slot.replace(minute=0, second=0, microsecond=0).isoformat()

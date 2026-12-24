@@ -1,5 +1,6 @@
 """Offline end-to-end checks. Uses the same routed TestClient as the Agents fixtures."""
 from dataclasses import replace
+from datetime import timedelta
 from uuid import uuid4
 import unittest
 from unittest.mock import patch
@@ -85,6 +86,25 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(self.begin("AI")["reason"], "event_taken")
         self.assertEqual(self.begin("AI", "other")["reason"], "pending_shared_job")
         self.assertEqual(self.cmd("view")["active_job"], first["run"]["job_id"])
+
+    def test_early_start_keeps_the_planned_slot(self):
+        self.now = (desk.timestamp(self.now) + timedelta(minutes=5)).isoformat()
+        self.assertTrue(self.cmd("watch", scheduled_for=self.now, notes={})["ok"])
+        self.assertEqual(self.cmd("watch", scheduled_for=self.now, notes={})["reason"],
+                         "watch_already_recorded")
+        self.assertTrue(self.begin()["ok"])
+        self.assertEqual(self.begin(event="second")["reason"], "slot_used")
+
+    def test_slot_bounds_and_cybersecurity_parity(self):
+        cmd = dict(topic="cybersecurity", scheduled_for="2026-12-24T20:00:00+03:00")
+        for now in ("2026-12-24T16:54:00Z", "2026-12-24T23:00:00Z"):
+            self.assertEqual(desk.slot_for(cmd, now), "2026-12-24T17:00:00+00:00")
+        for now in ("2026-12-24T16:53:59Z", "2026-12-24T23:00:01Z"):
+            with self.assertRaisesRegex(desk.Invalid, "slot_outside_window"):
+                desk.slot_for(cmd, now)
+        cmd["scheduled_for"] = "2026-12-24T21:00:00+03:00"
+        with self.assertRaisesRegex(desk.Invalid, "cybersecurity_not_scheduled"):
+            desk.slot_for(cmd, "2026-12-24T17:55:00Z")
 
     def test_responses_and_backwards_switch(self):
         run = self.begin()["run"]
