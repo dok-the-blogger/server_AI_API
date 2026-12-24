@@ -86,3 +86,37 @@ async def research_job_result(job_id: str, request: Request):
         return _error(exc)
     except Exception:
         return _error(ResearchError("research_unavailable", "Research result is temporarily unavailable."))
+
+
+@router.post("/research/desk/poster", include_in_schema=False)
+async def read_desk_poster(request: Request):
+    """Private loopback. Exact operation capability, bound article and version, no URL input."""
+    from fastapi.responses import Response
+    from experiments.doknews_research.desk_posters import fetch
+
+    missing = Response(status_code=404, headers={"Cache-Control": "no-store"})
+    if (not request.client or request.client.host != "127.0.0.1" or
+            request.headers.getlist("host") != ["127.0.0.1:9000"] or
+            any(k in request.headers for k in ("forwarded", "x-forwarded-for", "x-real-ip")) or
+            request.url.query or request.headers.get("content-type") != "application/json" or
+            request.headers.get("x-doknews-poster") != "1"):
+        return missing
+    try:
+        buf = bytearray()
+        async for chunk in request.stream():
+            if len(buf) + len(chunk) > 2048:
+                return missing
+            buf.extend(chunk)
+        body = json.loads(buf)
+        if not isinstance(body, dict) or set(body) != {"operation_id","article_id","expected_version"}:
+            return missing
+        result = await asyncio.to_thread(fetch, request.app.state.research_controller,
+                                         body["operation_id"], body["article_id"], body["expected_version"])
+        if result:
+            image, digest = result
+            return Response(image, media_type="application/octet-stream",
+                            headers={"Cache-Control":"no-store", "X-Content-Type-Options":"nosniff",
+                                     "X-Poster-SHA256":digest})
+    except Exception:
+        pass
+    return missing

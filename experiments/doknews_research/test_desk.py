@@ -241,3 +241,69 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(self.cmd("view")["legacy_pending"], [pointer])
         self.assertEqual(self.begin()["reason"], "legacy_event_unresolved")
         self.assertTrue(self.begin(event="independent")["ok"])
+
+    def poster_target(self):
+        run = self.begin()["run"]
+        self.execute(run)
+        args = dict(owner=self.owner, run_id=run["run_id"])
+        draft = dict(title="Draft", body_text="Test", operation_id=identifier(), state="draft")
+        self.assertTrue(self.cmd("save", **args, rev=1, stage="draft_pending", payload=draft)["ok"])
+        self.assertTrue(self.cmd("save", **args, rev=2, stage="draft", operation_id=draft["operation_id"],
+                                 article_id="slug", short_id=1, version=1, verified_state="draft")["ok"])
+        return dict(**args, rev=3)
+
+    def test_generated_poster_handoff(self):
+        import base64
+        from experiments.doknews_research import desk_posters
+        args = self.poster_target()
+        photo = b"\x89PNG\r\n\x1a\n" + b"x" * 180000
+        encoded = base64.b64encode(photo).decode()
+        key = identifier()
+        first = dict(**args, upload_id=key, part=0, total=2, chunk=encoded[:240000])
+        last = dict(first, part=1, chunk=encoded[240000:])
+        self.assertFalse(self.cmd("poster", **last)["ok"])
+        self.assertFalse(self.cmd("poster", **dict(first, owner=identifier()))["ok"])
+        self.assertFalse(self.cmd("poster", **dict(first, rev=2))["ok"])
+        self.assertFalse(self.cmd("poster", **first)["complete"])
+        self.assertEqual(self.cmd("poster", **dict(first, chunk="A"*240000))["reason"], "part_conflict")
+        done = self.cmd("poster", rid=self.key, **last)
+        operation = done["operation_id"]
+        self.assertTrue(done["complete"])
+        self.assertEqual(self.cmd("poster", rid=self.key, **last)["operation_id"], operation)
+        with self.ledger._connect() as db:
+            self.assertLess(db.execute("SELECT max(length(command)) FROM desk_log WHERE op='poster'").fetchone()[0], 1000)
+        self.assertIsNone(desk_posters.fetch(self.controller, operation, "slug", 1))
+        target = dict(article_id="slug", expected_version=1, operation_id=operation,
+                      state="published", save_previous=True, poster_meta={"ai_generated": True})
+        self.assertFalse(self.cmd("save", **args, stage="publish_pending", payload=dict(target, poster_url="x"))["ok"])
+        self.assertTrue(self.cmd("save", **args, stage="publish_pending", payload=target)["ok"])
+        self.assertIsNone(desk_posters.fetch(self.controller, operation, "other", 1))
+        self.assertIsNone(desk_posters.fetch(self.controller, operation, "slug", 2))
+        async def local(scope, receive, send):
+            await self.app(dict(scope, client=("127.0.0.1", 4321)), receive, send)
+        with base.TestClient(local, base_url="http://127.0.0.1:9000") as http:
+            headers = {"X-Doknews-Poster": "1"}
+            body = dict(operation_id=operation, article_id="slug", expected_version=1)
+            endpoint = "/research/desk/poster"
+            self.assertEqual(self.http.post(endpoint, headers=headers, json=body).status_code, 404)
+            self.assertEqual(http.post(endpoint, headers={**headers, "Forwarded":"for=x"}, json=body).status_code, 404)
+            result = http.post(endpoint, headers=headers, json=body)
+            self.assertEqual(result.content, photo)
+            self.assertEqual(result.headers["x-poster-sha256"], done["sha256"])
+        self.assertTrue(self.cmd("save", **dict(args, rev=4), stage="published", operation_id=operation,
+                                 article_id="slug", short_id=1, version=2, verified_state="published")["ok"])
+        self.assertEqual(desk_posters.fetch(self.controller, operation, "slug", 1)[0], photo)
+        with self.ledger._connect(write=True) as db:
+            desk_posters.prune(db, "2100-01-01T00:00:00+00:00")
+            self.assertEqual(db.execute("SELECT count(*) FROM desk_parts").fetchone()[0], 0)
+        self.assertIsNone(desk_posters.fetch(self.controller, operation, "slug", 1))
+
+    def test_bad_poster_has_no_effect(self):
+        args = self.poster_target()
+        rec = dict(**args, upload_id=identifier(), part=0, total=1, chunk="aGVsbG8=")
+        self.assertFalse(self.cmd("poster", **rec)["ok"])
+        self.assertFalse(self.cmd("poster", **dict(rec, total=60))["ok"])
+        self.assertFalse(self.cmd("poster", **dict(rec, chunk="!!!!"))["ok"])
+        with self.ledger._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM desk_parts").fetchone()[0], 0)
+        self.assertEqual(self.cmd("get", run_id=args["run_id"])["run"]["rev"], 3)
