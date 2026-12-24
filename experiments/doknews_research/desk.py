@@ -5,6 +5,7 @@ import json
 import re
 from uuid import UUID
 
+from . import desk_posters
 from .server_config import EDITOR, SECRET, ResearchError, json_bytes, timestamp, utc_now, validate_snapshot
 from .signal_ledger import InvalidSnapshot, LedgerBusy
 
@@ -51,6 +52,7 @@ def identifier(s):
 
 
 def schema(db):
+    desk_posters.schema(db)
     # Separate additive tables. Old jobs always retain their original receipts.
     db.execute("""CREATE TABLE IF NOT EXISTS desk_legacy (
         topic TEXT PRIMARY KEY, rotation TEXT NOT NULL, pending TEXT NOT NULL)""")
@@ -105,6 +107,11 @@ def read_run(db, rid, topic, now, full=False):
              article_id=data.get("article_id"))
     if full:
         r["data"] = data
+        if r["stage"] == "draft":
+            r["poster_transport"] = dict(op="poster", max_bytes=desk_posters.MAX_BYTES,
+                base64_chars=desk_posters.PART, expiry_hours=6, fields=[
+                    "owner","run_id","rev","upload_id","part","total","chunk"],
+                operation_id="complete.operation_id", save_previous=True, ai_generated=True)
     return r
 
 
@@ -302,6 +309,7 @@ def change(db, cmd, now):
                 require(payload.get("article_id") == data["article_id"] and
                         payload.get("expected_version") == data["version"] and
                         payload.get("state") == "published", "wrong_publication_target")
+                desk_posters.bind(db, rid, payload, now)
             require(not db.execute("SELECT 1 FROM desk_writes WHERE operation_id=?", (operation,)).fetchone(),
                     "operation_id_used")
             db.execute("INSERT INTO desk_writes VALUES (?,?)", (operation, rid))
@@ -340,6 +348,8 @@ def change(db, cmd, now):
 
 def command(c, db, rid, cmd, now):
     op, topic = cmd["op"], cmd["topic"]
+    if op == "poster":
+        return desk_posters.stage(db, cmd, now)
     if op == "overview":
         return memory_overview(db, cmd, now)
     if op == "carry":
@@ -390,10 +400,14 @@ def dispatch(c, rid, cmd):
                 saved = json.loads(old[1])
                 saved["desk"]["replayed"] = True
                 return saved
+            if writing:
+                desk_posters.prune(db, now)
             result = command(c, db, rid, cmd, now)
             response = reply(**{"ok": True, **result})
             require(len(json_bytes(response)) < 118000, "response_too_large")
             if writing:
+                if op == "poster":
+                    raw = json_bytes({k: v for k, v in cmd.items() if k != "chunk"})
                 db.execute("INSERT INTO desk_log VALUES (?,?,?,?,?,?,?)",
                            (rid, digest, topic, op, now, raw.decode(), json_bytes(response).decode()))
             return response
