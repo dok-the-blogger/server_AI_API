@@ -13,13 +13,14 @@ from .signal_ledger import InvalidSnapshot, Ledger, LedgerBusy, LedgerError
 
 
 RECEIPT_FIELDS = (
+    "response_id", "web_requests", "web_actions", "cache_writes",
     "phase", "session_id", "turn_id", "submitted_at", "updated_at", "last_event",
     "result_status", "submission_attempts", "failure_code", "usage", "session_usage",
     "latest_usage_unknown", "latest_session_usage_unknown",
     "usage_scope", "session_usage_scope", "usage_is_provisional", "session_usage_is_provisional",
 )
 PUBLIC_JOB_FIELDS = (
-    "job_id", "consumer", "request_id", "status", "model", "selected_count", "pending_count",
+    "transport", "job_id", "consumer", "request_id", "status", "model", "selected_count", "pending_count",
     "pending_remaining", "total_count", "researched_count", "coverage", "input_coverage",
     "created_at", "updated_at", "failure_phase", "failure_message",
 )
@@ -40,6 +41,9 @@ class Controller:
         self.config = config
         ensure_state(config)
         self.ledger = Ledger(config.db_path)
+        from .desk import schema
+        with self.ledger._connect(write=True) as db:
+            schema(db)
 
     def worker_status(self) -> dict:
         try:
@@ -106,7 +110,8 @@ class Controller:
         if state is not None:
             result["receipt"] = {key: state[key] for key in RECEIPT_FIELDS if key in state}
             result["receipt"]["usage_status"] = (
-                "available" if state.get("session_usage") is not None else
+                "available" if state.get("session_usage") is not None or (
+                    state.get("transport") == "responses" and state.get("usage") is not None) else
                 "unavailable" if state.get("usage_refresh_attempted_at") or
                 job["status"] == "failed" else "pending")
             result["receipt"]["usage_checked_at"] = (
@@ -150,6 +155,9 @@ class Controller:
             raise ResearchError("invalid_request", "Supply only request_id, consumer and snapshot.", 422)
         request_id = checked_uuid(body["request_id"])
         consumer, snapshot = body["consumer"], body["snapshot"]
+        if consumer == "doknews-desk-v1":
+            from .desk import dispatch
+            return dispatch(self, request_id, snapshot)
         if consumer not in self.config.consumers:
             raise ResearchError("consumer_not_configured", "This research consumer is not configured.", 422)
         try:
@@ -163,7 +171,7 @@ class Controller:
             if not self.config.api_enabled:
                 raise ResearchError("research_disabled", "New research is not enabled on this server.")
             job = self.ledger.enqueue(consumer, request_id, snapshot, self.config.route(consumer).model,
-                                      self.config.max_signals)
+                                      self.config.max_signals, transport=self.config.transport(consumer))
             return self.public_job(job)
         except LedgerBusy as exc:
             raise ResearchError("consumer_busy", f"Recover the existing research job {exc.job_id} first.", 409) from None

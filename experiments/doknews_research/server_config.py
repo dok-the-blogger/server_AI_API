@@ -53,6 +53,10 @@ class ServerConfig:
     flex_max_seconds: int = 1800
     # The base model/tier still belong to other consumers and legacy jobs.
     doknews_profile: str = "luna_standard"
+    doknews_transport: str = "responses"
+
+    def transport(self, consumer: str) -> str:
+        return self.doknews_transport if consumer == EDITOR and self.doknews_profile == "luna_standard" else "agents"
 
     def route(self, consumer: str, *, recorded_model: str | None = None) -> ServerConfig:
         """Select on the server only. A queued job keeps its original route on rollback."""
@@ -129,6 +133,7 @@ def load_config(path: Path) -> ServerConfig:
             or not isinstance(cfg.poll_seconds, (int, float)) or isinstance(cfg.poll_seconds, bool)
             or not 1 <= cfg.poll_seconds <= 30 or cfg.reasoning_effort not in ("low", "medium", "high")
             or cfg.service_tier not in ("default", "flex")
+            or cfg.doknews_transport not in ("responses", "agents")
             or cfg.doknews_profile not in ("luna_standard", "legacy")
             or type(cfg.flex_max_seconds) is not int or not 30 <= cfg.flex_max_seconds <= 3600
             or not cfg.consumers or len(cfg.consumers) > 16

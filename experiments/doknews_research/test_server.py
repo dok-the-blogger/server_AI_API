@@ -45,7 +45,8 @@ class ServerFlowTests(unittest.TestCase):
             path = self.skill / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("Offline research policy fixture.\n", encoding="utf-8")
-        self.cfg = ServerConfig(self.root / "state", self.skill, Path(sys.executable), api_enabled=True)
+        self.cfg = ServerConfig(self.root / "state", self.skill, Path(sys.executable), api_enabled=True,
+                                doknews_transport="agents")
         self.controller = Controller(self.cfg)
         self.heartbeat()
         self.sessions = FakeSessions()
