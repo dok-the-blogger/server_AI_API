@@ -91,7 +91,11 @@ class ServerFlowTests(unittest.TestCase):
         final = execute_job(self.cfg, self.controller.ledger, job["job_id"], client_factory=self.factory)
         self.assertEqual(final["status"], "completed")
         self.assertEqual(self.sessions.creates, 1)
-        self.assertEqual(self.sessions.request["agent"]["model"], "gpt-6.1-sol")
+        self.assertEqual(self.sessions.request["agent"]["model"], "gpt-6-luna")
+        self.assertEqual(self.sessions.request["agent"]["service_tier"], "default")
+        self.assertEqual(self.sessions.request["agent"]["reasoning"], {"effort": "medium"})
+        self.assertEqual(self.sessions.request["environment"], {"type": "none"})
+        self.assertEqual(self.sessions.request["agent"]["tools"][0]["type"], "web_search")
         self.assertNotIn("spend_control", self.sessions.request)
         status = self.http.get(f"/research/jobs/{job['job_id']}", headers=self.headers).json()
         self.assertEqual(status["status"], "completed")
@@ -347,7 +351,7 @@ class ServerFlowTests(unittest.TestCase):
                         with patch.object(server_pilot, "RESEARCH_CONTRACT", self.root / "absent-contract.md"), redirect_stderr(errors):
                             self.assertEqual(server_main(["check", "--config", "/private/config.json"]), 2)
         self.assertEqual(json.loads(output.getvalue()), {
-            "status": "ready", "api_enabled": True, "model": self.cfg.model,
+            "status": "ready", "api_enabled": True, "model": "gpt-6-luna",
             "sdk_version": "3.49.0", "policy_files_count": 1, "api_request_made": False,
         })
         self.assertEqual(json.loads(errors.getvalue())["error"]["code"], "policy_unavailable")
@@ -468,6 +472,58 @@ class ServerFlowTests(unittest.TestCase):
         self.assertEqual(final["status"], "completed")
         self.assertEqual(self.sessions.creates, 1)
 
+    def test_doknews_profile_and_exact_replay_across_switch(self):
+        legacy = replace(self.cfg, doknews_profile="legacy")
+        self.controller.config = legacy
+        first = self.submit().json()
+        self.assertEqual(first["model"], "gpt-6.1-sol")
+        self.controller.config = self.cfg
+        self.assertEqual(self.submit().json()["job_id"], first["job_id"])
+        modified = {**self.snapshot, "archive_articles": [{"title": "changed"}]}
+        self.assertEqual(self.submit({**self.body, "snapshot": modified}).status_code, 409)
+        self.assertEqual(self.sessions.creates, 0)
+        finished = execute_job(self.cfg, self.controller.ledger, first["job_id"], client_factory=self.factory)
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(self.sessions.request["agent"]["service_tier"], "flex")
+        self.assertEqual(self.sessions.request["agent"]["model"], "gpt-6.1-sol")
+        self.assertEqual(self.submit().json()["job_id"], first["job_id"])
+        skip = {**self.body, "request_id": str(uuid.uuid4())}
+        self.assertEqual(self.submit(skip).json()["status"], "no_signals")
+        self.controller.config = legacy
+        self.assertEqual(self.submit(skip).json()["status"], "no_signals")
+        self.assertEqual(self.sessions.creates, 1)
+
+    def test_luna_job_survives_rollback_without_changing_other_consumers(self):
+        self.assertEqual(self.cfg.route("another-consumer").model, "gpt-6.1-sol")
+        self.assertEqual(self.cfg.route("another-consumer").service_tier, "flex")
+        job = self.submit().json()
+        self.assertEqual(job["model"], "gpt-6-luna")
+        legacy = replace(self.cfg, doknews_profile="legacy")
+        self.controller.config = legacy
+        self.assertEqual(self.submit().json()["job_id"], job["job_id"])
+        done = execute_job(legacy, self.controller.ledger, job["job_id"], client_factory=self.factory)
+        self.assertEqual(done["status"], "completed")
+        agent = self.sessions.request["agent"]
+        self.assertEqual((agent["model"], agent["service_tier"]), ("gpt-6-luna", "default"))
+        self.assertEqual(self.sessions.creates, 1)
+
+    def test_catalog_is_read_only_and_errors_are_redacted(self):
+        from experiments.doknews_research.server_runner import observe_catalog
+        models = SimpleNamespace(list=lambda: SimpleNamespace(
+            data=[SimpleNamespace(id=v) for v in ("gpt-6-luna", "gpt-6.2-luna", "other", "bad\nname")]))
+        client = SimpleNamespace(models=models)
+        out = io.StringIO()
+        with patch.object(server_pilot, "make_client", return_value=nullcontext(client)) as make:
+            with redirect_stdout(out):
+                observe_catalog()
+                models.list = lambda: (_ for _ in ()).throw(RuntimeError("sensitive"))
+                observe_catalog()
+            self.assertEqual(make.call_count, 2)
+        good, bad = [json.loads(line.split(" ", 1)[1]) for line in out.getvalue().splitlines()]
+        self.assertEqual(good, {"status": "ok", "ids": ["gpt-6-luna", "gpt-6.2-luna"]})
+        self.assertEqual(bad, {"status": "unavailable"})
+        self.assertEqual(self.sessions.creates, 0)
+
     def test_private_result_tampering_is_detected(self):
         job = self.submit().json()
         final = execute_job(self.cfg, self.controller.ledger, job["job_id"], client_factory=self.factory)
@@ -479,8 +535,11 @@ class ServerFlowTests(unittest.TestCase):
         good = {"state_dir": str(self.cfg.state_dir), "skill_dir": str(self.skill), "worker_python": sys.executable}
         path.write_text(json.dumps(good))
         self.assertFalse(load_config(path).api_enabled)
+        path.write_text(json.dumps({**good, "model": "gpt-6.1-sol"}))
+        route = load_config(path).route("doknews-api-hourly")
+        self.assertEqual((route.model, route.service_tier), ("gpt-6-luna", "default"))
         for changes in ({"state_dir": str(REPO)}, {"consumers": "hourly"},
-                        {"consumers": [{}]}, {"model": "gpt-6-astra"},
+                        {"consumers": [{}]}, {"model": "gpt-6-astra"}, {"doknews_profile": "auto"},
                         {"openai_key_file": "sk-proj-" + "X" * 40}):
             path.write_text(json.dumps({**good, **changes}))
             with self.assertRaises(ResearchError):

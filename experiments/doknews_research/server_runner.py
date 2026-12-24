@@ -20,12 +20,12 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pilot
     import launcher
-    from server_config import (ResearchError, ServerConfig, ensure_state, json_bytes,
+    from server_config import (EDITOR, ResearchError, ServerConfig, ensure_state, json_bytes,
                                load_config, read_private_json, utc_now, validate_snapshot)
     from signal_ledger import Ledger, LedgerError
 else:
     from . import pilot, launcher
-    from .server_config import (ResearchError, ServerConfig, ensure_state, json_bytes,
+    from .server_config import (EDITOR, ResearchError, ServerConfig, ensure_state, json_bytes,
                                 load_config, read_private_json, utc_now, validate_snapshot)
     from .signal_ledger import Ledger, LedgerError
 
@@ -62,7 +62,8 @@ def validate_runtime(cfg: ServerConfig) -> dict:
         pilot.read_research_contract()
     except (pilot.PilotError, OSError) as exc:
         raise ResearchError("policy_unavailable", "The research contract is unavailable or invalid.") from exc
-    return {"status": "ready", "api_enabled": cfg.api_enabled, "model": cfg.model,
+    active = cfg.route(EDITOR) if EDITOR in cfg.consumers else cfg
+    return {"status": "ready", "api_enabled": cfg.api_enabled, "model": active.model,
             "sdk_version": "3.49.0", "policy_files_count": 1, "api_request_made": False}
 
 
@@ -152,6 +153,7 @@ def execute_job(cfg: ServerConfig, ledger: Ledger, job_id: str, *, client_factor
     run_dir = checked_run_path(cfg, job)
     try:
         validate_snapshot(job["snapshot"], cfg)
+        cfg = cfg.route(job["consumer"], recorded_model=job["model"])
         if job["model"] != cfg.model:
             raise ResearchError("profile_changed", "Queued job no longer matches the configured model.")
         ledger.bind_run(job_id, run_dir)
@@ -251,6 +253,8 @@ def refresh_usage_job(cfg: ServerConfig, ledger: Ledger, job: dict, *, client_fa
                 if session.get("id") != state["session_id"]:
                     raise pilot.PilotError("Usage session does not match the saved run.")
                 usage = session.get("usage")
+                if job["consumer"] == EDITOR:
+                    observe_usage(job["job_id"], session)
                 state = pilot.update_receipt(run_dir,
                     session_usage=usage if usage is not None else state.get("session_usage"),
                     latest_session_usage_unknown=usage is None,
@@ -259,6 +263,54 @@ def refresh_usage_job(cfg: ServerConfig, ledger: Ledger, job: dict, *, client_fa
                 # Accounting is optional. Keep the dossier and last known counters.
                 pass
     ledger.finish(job["job_id"], state, run_dir / "dossier.md")
+
+
+def emit_monitor(event: str, **fields):
+    """Bounded operational fields only. Logging must not gate editorial work."""
+    try:
+        print("DOKNEWS_" + event + " " + json.dumps(fields, sort_keys=True), flush=True)
+    except Exception:
+        pass
+
+
+def observe_catalog():
+    """Read the project's model catalogue only. A listing is not a live capability test."""
+    try:
+        with pilot.make_client(timeout=12) as client:
+            page = client.models.list()
+            if not isinstance(page.data, list) or not page.data:
+                raise ValueError()
+            ids = {item.id for item in page.data if isinstance(item.id, str)
+                   and re.fullmatch(r"gpt-[0-9]+(?:\.[0-9]+)?-luna(?:-[a-z0-9.-]{1,48})?", item.id)}
+            partial = bool(getattr(page, "has_more", False)) or len(ids) > 48
+        emit_monitor("LUNA_CATALOG", status="partial" if partial else "ok", ids=sorted(ids)[:48])
+    except Exception:
+        emit_monitor("LUNA_CATALOG", status="unavailable")
+
+
+def observe_usage(job_id, session):
+    # One session total per job. Null counters are not zero or a billing receipt.
+    usage = session.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    details = usage.get("input_tokens_details")
+    spend = session.get("spend_control")
+
+    def counter(obj, field):
+        value = obj.get(field) if isinstance(obj, dict) else None
+        return value if type(value) is int and value >= 0 else None
+
+    emit_monitor("USAGE", job_id=job_id, input=counter(usage, "input_tokens"),
+                 cached=counter(details, "cached_tokens"), output=counter(usage, "output_tokens"),
+                 provisional_cents=counter(spend, "consumed"))
+
+
+def observe_job(cfg, job, result, elapsed):
+    if job["consumer"] != EDITOR:
+        return
+    route = cfg.route(EDITOR, recorded_model=job["model"])
+    emit_monitor("RESEARCH", job_id=job["job_id"], model=route.model, tier=route.service_tier,
+                 status=result["status"], elapsed_s=round(elapsed, 2))
 
 
 def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
@@ -270,6 +322,12 @@ def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
         try:
             validate_runtime(cfg)
             ledger = Ledger(cfg.db_path)
+            watch = not once and EDITOR in cfg.consumers
+            next_catalog = 0.0
+            if watch:
+                route = cfg.route(EDITOR)
+                emit_monitor("ROUTE", consumer=EDITOR, model=route.model, tier=route.service_tier,
+                             reasoning=route.reasoning_effort)
             while True:
                 if stop_requested.is_set():
                     raise KeyboardInterrupt()
@@ -289,6 +347,12 @@ def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
                 job = ledger.next_queued()
                 if job is None:
                     heartbeat.update("idle")
+                    if watch and time.monotonic() >= next_catalog:
+                        next_catalog = time.monotonic() + 86400
+                        try:
+                            threading.Thread(target=observe_catalog, name="luna-catalog", daemon=True).start()
+                        except RuntimeError:
+                            emit_monitor("LUNA_CATALOG", status="unavailable")
                     before = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
                     try:
                         due = ledger.next_usage_refresh(before)
@@ -303,7 +367,10 @@ def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
                     time.sleep(cfg.poll_seconds)
                     continue
                 heartbeat.update("running", job["job_id"])
+                started = time.monotonic()
                 result = execute_job(cfg, ledger, job["job_id"])
+                if watch:
+                    observe_job(cfg, job, result, time.monotonic() - started)
                 # pilot.run records/cancels an interrupted observation and then
                 # raises PilotError. Preserve the OS stop request across that
                 # conversion so shutdown cannot continue with another queued job.

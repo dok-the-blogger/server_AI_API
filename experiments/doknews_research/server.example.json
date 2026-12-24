@@ -6,6 +6,7 @@
   "api_enabled": false,
   "consumers": ["doknews-api-hourly"],
   "model": "gpt-6.1-sol",
+  "doknews_profile": "luna_standard",
   "max_signals": 3,
   "max_snapshot_hours": 1.0,
   "max_seconds": 900,

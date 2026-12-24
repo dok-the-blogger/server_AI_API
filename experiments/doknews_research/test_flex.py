@@ -16,7 +16,11 @@ from experiments.doknews_research.signal_ledger import Ledger, LedgerError
 
 
 class FlexFlowTests(unittest.TestCase):
-    setUp = fixtures.ServerFlowTests.setUp
+    def setUp(self):
+        fixtures.ServerFlowTests.setUp(self)
+        self.cfg = replace(self.cfg, doknews_profile="legacy")
+        self.controller.config = self.cfg
+
     heartbeat = fixtures.ServerFlowTests.heartbeat
     submit = fixtures.ServerFlowTests.submit
     factory = fixtures.ServerFlowTests.factory

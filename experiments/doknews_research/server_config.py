@@ -1,7 +1,7 @@
 """Configuration shared by the small HTTP control plane and isolated worker."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -15,6 +15,10 @@ MAX_SNAPSHOT_BYTES = 480_000
 MAX_DOSSIER_BYTES = 2_000_000
 CONSUMER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 SECRET = re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}")
+
+
+EDITOR = "doknews-api-hourly"
+LUNA = "gpt-6-luna"
 
 
 class ResearchError(Exception):
@@ -47,6 +51,15 @@ class ServerConfig:
     reasoning_effort: str = "medium"
     service_tier: str = "flex"
     flex_max_seconds: int = 1800
+    # The base model/tier still belong to other consumers and legacy jobs.
+    doknews_profile: str = "luna_standard"
+
+    def route(self, consumer: str, *, recorded_model: str | None = None) -> ServerConfig:
+        """Select on the server only. A queued job keeps its original route on rollback."""
+        if consumer == EDITOR and (recorded_model == LUNA or
+                                   (recorded_model is None and self.doknews_profile == "luna_standard")):
+            return replace(self, model=LUNA, service_tier="default")
+        return self
 
     @property
     def db_path(self) -> Path:
@@ -116,11 +129,12 @@ def load_config(path: Path) -> ServerConfig:
             or not isinstance(cfg.poll_seconds, (int, float)) or isinstance(cfg.poll_seconds, bool)
             or not 1 <= cfg.poll_seconds <= 30 or cfg.reasoning_effort not in ("low", "medium", "high")
             or cfg.service_tier not in ("default", "flex")
+            or cfg.doknews_profile not in ("luna_standard", "legacy")
             or type(cfg.flex_max_seconds) is not int or not 30 <= cfg.flex_max_seconds <= 3600
             or not cfg.consumers or len(cfg.consumers) > 16
             or len(set(cfg.consumers)) != len(cfg.consumers)
             or any(not isinstance(x, str) or not CONSUMER.fullmatch(x) for x in cfg.consumers)):
-        raise ResearchError("invalid_config", "Research configuration is outside the supported Sol profile.")
+        raise ResearchError("invalid_config", "Research configuration is outside the supported server profiles.")
     repo = Path(__file__).resolve().parents[2]
     state = cfg.state_dir.resolve()
     if state == Path(state.anchor) or state == repo or repo in state.parents or state in repo.parents:

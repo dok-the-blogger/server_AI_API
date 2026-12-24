@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 import uuid
 
-from .server_config import (MAX_DOSSIER_BYTES, ResearchError, ServerConfig, SnapshotRejected,
+from .server_config import (EDITOR, LUNA, MAX_DOSSIER_BYTES, ResearchError, ServerConfig, SnapshotRejected,
                             ensure_state, read_private_json, timestamp,
                             validate_snapshot)
 from .signal_ledger import InvalidSnapshot, Ledger, LedgerBusy, LedgerError
@@ -116,7 +116,20 @@ class Controller:
     def _replay_before_enqueue(self, consumer: str, request_id: str, snapshot: dict) -> dict | None:
         try:
             validate_snapshot(snapshot, self.config, check_freshness=False)
-            old = self.ledger.replay(consumer, request_id, snapshot, self.config.model, self.config.max_signals)
+            model = self.config.route(consumer).model
+            try:
+                old = self.ledger.replay(consumer, request_id, snapshot, model, self.config.max_signals)
+            except InvalidSnapshot:
+                raise
+            except LedgerError:
+                # The request hash includes the server-selected model. Only look up
+                # a recorded request under its other permitted hash, never enqueue it.
+                if consumer != EDITOR or not self.ledger.request_recorded(consumer, request_id):
+                    raise
+                previous = self.config.model if model == LUNA else LUNA
+                old = self.ledger.replay(consumer, request_id, snapshot, previous, self.config.max_signals)
+                if old is None:
+                    raise
             if old is None:
                 validate_snapshot(snapshot, self.config)
             return old
@@ -149,7 +162,8 @@ class Controller:
                 raise ResearchError("worker_not_ready", "Research worker is not ready; no new job was accepted.")
             if not self.config.api_enabled:
                 raise ResearchError("research_disabled", "New research is not enabled on this server.")
-            job = self.ledger.enqueue(consumer, request_id, snapshot, self.config.model, self.config.max_signals)
+            job = self.ledger.enqueue(consumer, request_id, snapshot, self.config.route(consumer).model,
+                                      self.config.max_signals)
             return self.public_job(job)
         except LedgerBusy as exc:
             raise ResearchError("consumer_busy", f"Recover the existing research job {exc.job_id} first.", 409) from None
