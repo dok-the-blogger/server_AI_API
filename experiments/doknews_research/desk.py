@@ -52,6 +52,8 @@ def identifier(s):
 
 def schema(db):
     # Separate additive tables. Old jobs always retain their original receipts.
+    db.execute("""CREATE TABLE IF NOT EXISTS desk_legacy (
+        topic TEXT PRIMARY KEY, rotation TEXT NOT NULL, pending TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS desk_runs (
         run_id TEXT PRIMARY KEY, topic TEXT NOT NULL, slot TEXT NOT NULL, owner TEXT NOT NULL,
         rev INTEGER NOT NULL, stage TEXT NOT NULL, job_id TEXT REFERENCES jobs(job_id),
@@ -114,6 +116,77 @@ def slot_for(cmd, now):
     return slot.replace(minute=0, second=0, microsecond=0).isoformat()
 
 
+
+POOLS = {"due": 10, "pending": 5, "recent": 5, "other": 10}
+
+
+def cursors(value):
+    require(isinstance(value, dict) and set(value) <= set(POOLS), "invalid_rotation")
+    return {k: identifier(v) for k, v in value.items() if v is not None}
+
+
+def inherited(db, topic):
+    row = db.execute("SELECT rotation,pending FROM desk_legacy WHERE topic=?", (topic,)).fetchone()
+    old = json.loads(row[0]) if row else {}
+    prior = db.execute("""SELECT json_extract(notes, '$.rotation') FROM desk_watch
+                          WHERE topic=? AND json_type(notes, '$.rotation')='object'
+                          ORDER BY slot DESC LIMIT 1""", (topic,)).fetchone()
+    return dict(rotation=json.loads(prior[0]) if prior else old,
+                legacy_pending=json.loads(row[1]) if row else [])
+
+
+def memory_overview(db, cmd, now):
+    # Only ids, times and the pending flag are needed; keep text in DOK Agents.
+    cards = cmd.get("cards")
+    require(isinstance(cards, list) and len(cards) <= 4500 and type(cmd.get("complete")) is bool,
+            "expected_compact_cards")
+    before = inherited(db, cmd["topic"])["rotation"]
+    asof = timestamp(now)
+    groups = {key: [] for key in POOLS}
+    seen = set()
+    for row in cards:
+        require(isinstance(row, list) and len(row) == 4, "expected_id_review_updated_pending")
+        mid, due, updated, pending = row
+        require(identifier(mid) not in seen and type(pending) is bool, "duplicate_or_invalid_card")
+        seen.add(mid)
+        group = ("due" if due and timestamp(due) <= asof else "pending" if pending
+                 else "recent" if timestamp(updated) >= asof - timedelta(hours=48) else "other")
+        groups[group].append(mid)
+    for k, values in groups.items():
+        cursor = before.get(k, "")
+        values.sort(key=lambda val: (val <= cursor, val))
+    used = {k: min(POOLS[k], len(group)) for k, group in groups.items()}
+    for k, group in groups.items():
+        used[k] += min(len(group) - used[k], 30 - sum(used.values()))
+    rotation = dict(before)
+    if cmd["complete"]:
+        for k, n in used.items():
+            if n:
+                rotation[k] = groups[k][n - 1]
+    return dict(selected=[mid for k in POOLS for mid in groups[k][:used[k]]],
+                counts={k: len(group) for k, group in groups.items()}, shown=used,
+                complete=cmd["complete"], rotation=rotation)
+
+
+def carry(db, cmd):
+    # Add a read-only pointer once. Never infer ownership or invoke a site operation from it.
+    topic, pending = cmd["topic"], cmd.get("pending", [])
+    require(cmd.get("archive_version") == 5142 and isinstance(pending, list) and len(pending) <= 8,
+            "invalid_archive")
+    require(not db.execute("SELECT 1 FROM desk_legacy WHERE topic=?", (topic,)).fetchone()
+            and not db.execute("SELECT 1 FROM desk_watch WHERE topic=?", (topic,)).fetchone()
+            and not db.execute("SELECT 1 FROM desk_runs WHERE topic=?", (topic,)).fetchone(),
+            "already_initialized")
+    for r in pending:
+        require(isinstance(r, dict) and set(r) == {"run_id", "article_id", "operation_id", "start_line",
+                                                   "max_lines", "event_key"}
+                and identifier(r["run_id"]) and identifier(r["operation_id"])
+                and line(r["article_id"], 240) and line(r["event_key"], 180)
+                and 1 <= r["start_line"] <= 214512 and 1 <= r["max_lines"] <= 1000, "invalid_pointer")
+    db.execute("INSERT INTO desk_legacy VALUES (?,?,?)",
+               (topic, json.dumps(cursors(cmd["rotation"])), json_bytes(pending).decode()))
+    return inherited(db, topic)
+
 def overview(c, db, topic, now):
     choice, until = route(db, now)
     rows = db.execute("""SELECT run_id FROM desk_runs WHERE topic=? AND stage NOT IN ('published','skipped')
@@ -124,7 +197,7 @@ def overview(c, db, topic, now):
     recent = [dict(r) for r in db.execute("""SELECT topic,run_id,stage,article_id FROM (
         SELECT topic,run_id,stage,json_extract(data,'$.article_id') AS article_id,updated_at
         FROM desk_runs WHERE topic=? ORDER BY updated_at DESC LIMIT 4)""", (topic,))]
-    return dict(route=choice, quota_until=until, model=c.config.route(EDITOR).model,
+    return dict(**inherited(db, topic), route=choice, quota_until=until, model=c.config.route(EDITOR).model,
                 transport=c.config.transport(EDITOR), worker=c.worker_status()["phase"],
                 active_job=c.ledger._blocking_job_id(db, EDITOR), now=now, recent=recent,
                 runs=[r for r in current if r["stage"] != "failed"][:10],
@@ -149,10 +222,13 @@ def start(c, db, rid, cmd, now):
     from .signal_ledger import _snapshot
     frozen, identities = _snapshot(packet)
     events, brief = [], []
+    held = {p["event_key"] for row in db.execute("SELECT pending FROM desk_legacy")
+            for p in json.loads(row[0])}
     for s in signals:
         key = s.get("editorial_event_key")
         require(line(key, 180) and key == key.strip().casefold(), "invalid_event_key")
         require(s["source_url"].startswith(("https://", "http://")), "source_link_required")
+        require(key not in held, "legacy_event_unresolved")
         prev = db.execute("SELECT run_id FROM desk_events WHERE event_key=?", (key,)).fetchone()
         if prev:
             linked = db.execute("SELECT topic FROM desk_runs WHERE run_id=?", (prev[0],)).fetchone()
@@ -261,6 +337,10 @@ def change(db, cmd, now):
 
 def command(c, db, rid, cmd, now):
     op, topic = cmd["op"], cmd["topic"]
+    if op == "overview":
+        return memory_overview(db, cmd, now)
+    if op == "carry":
+        return carry(db, cmd)
     if op == "view":
         return overview(c, db, topic, now)
     if op == "get":
@@ -269,6 +349,8 @@ def command(c, db, rid, cmd, now):
         slot = slot_for(cmd, now)
         notes = cmd.get("notes")
         require(isinstance(notes, dict) and len(json_bytes(notes)) <= 8000, "bounded_notes_required")
+        if "rotation" in notes:
+            notes["rotation"] = cursors(notes["rotation"])
         require(not db.execute("SELECT 1 FROM desk_watch WHERE topic=? AND slot=?", (topic, slot)).fetchone(),
                 "watch_already_recorded")
         db.execute("INSERT INTO desk_watch VALUES (?,?,?)", (topic, slot, json_bytes(notes).decode()))
@@ -296,7 +378,7 @@ def dispatch(c, rid, cmd):
         raw = json_bytes(cmd)
         require(not SECRET.search(raw.decode()) and not SECRET_DATA.search(raw.decode()), "sensitive_data")
         digest = hashlib.sha256(raw).hexdigest()
-        writing = op not in ("view", "get")
+        writing = op not in ("view", "get", "overview")
         with c.ledger._connect(write=writing) as db:
             now = utc_now()
             old = db.execute("SELECT digest,reply FROM desk_log WHERE request_id=?", (rid,)).fetchone()

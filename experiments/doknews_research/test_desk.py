@@ -194,3 +194,30 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(other["run"]["job_id"], run["job_id"])
         self.assertEqual(other["run"]["route"], "paired_dossier")
         self.assertEqual(self.r.posts, 1)
+
+    def test_bounded_rotation_and_incomplete_scan(self):
+        ids = sorted(identifier() for _ in range(39))
+        old = "2020-01-01T00:00:00Z"
+        cards = [[x, old if i < 28 else None, old, False] for i, x in enumerate(ids)]
+        self.assertTrue(self.cmd("carry", archive_version=5142, rotation={"due": ids[2]})["ok"])
+        partial = self.cmd("overview", cards=cards, complete=False)
+        self.assertEqual(partial["rotation"], {"due": ids[2]})
+        selected = self.cmd("overview", cards=cards, complete=True)
+        self.assertEqual(len(selected["selected"]), 30)
+        self.assertEqual(selected["selected"][0], ids[3])
+        self.assertEqual(selected["shown"]["other"], 10)
+        self.assertNotIn("other", self.cmd("view")["rotation"])
+        self.assertTrue(self.cmd("watch", scheduled_for=self.now,
+                                 notes={"rotation": selected["rotation"]})["ok"])
+        self.assertEqual(self.cmd("view")["rotation"], selected["rotation"])
+        self.assertEqual(self.cmd("overview", cards=cards, complete=True)["selected"][0], ids[23])
+        self.assertFalse(self.cmd("overview", cards=cards + cards, complete=True)["ok"])
+
+    def test_archive_pointer_protects_one_event_only(self):
+        pointer = dict(run_id=identifier(), article_id="old", operation_id=identifier(),
+                       event_key="news", start_line=100, max_lines=200)
+        self.assertTrue(self.cmd("carry", archive_version=5142, rotation={}, pending=[pointer])["ok"])
+        self.assertFalse(self.cmd("carry", archive_version=5142, rotation={})["ok"])
+        self.assertEqual(self.cmd("view")["legacy_pending"], [pointer])
+        self.assertEqual(self.begin()["reason"], "legacy_event_unresolved")
+        self.assertTrue(self.begin(event="independent")["ok"])
