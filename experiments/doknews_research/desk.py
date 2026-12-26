@@ -88,7 +88,8 @@ def read_run(db, rid, topic, now, full=False):
     data = json.loads(r.pop("data"))
     if r["job_id"]:
         job = db.execute("""SELECT status,usage_limit_verified,response_settled,cancel_verified,
-                       failure_phase,run_id FROM jobs WHERE job_id=?""", (r["job_id"],)).fetchone()
+                       failure_phase,run_id,CASE WHEN response_settled THEN receipt_json END AS settled
+                       FROM jobs WHERE job_id=?""", (r["job_id"],)).fetchone()
         r["job_status"] = job["status"]
         if r["stage"] == "research":
             if job["status"] == "completed":
@@ -99,6 +100,12 @@ def read_run(db, rid, topic, now, full=False):
                   job["failure_phase"] == "capacity_unavailable" or
                   (job["failure_phase"] == "preflight_failed" and job["run_id"] is None)):
                 r["stage"] = "failed"
+                if job["settled"]:
+                    receipt = json.loads(job["settled"])
+                    if receipt.get("failure_code") == "invalid_request_error":
+                        r.update(failure_code="invalid_request_error", retry_advice="do_not_repeat")
+                        if (receipt.get("response_proof") or {}).get("detail") == "request_blocked":
+                            r["failure_detail"] = "request_blocked"
             if job["failure_phase"]:
                 r["failure"] = job["failure_phase"]
     r["claimable"] = (r["stage"] in STATES and
@@ -204,9 +211,15 @@ def overview(c, db, topic, now):
     current = [read_run(db, row[0], topic, now) for row in rows]
     scans = db.execute("SELECT slot,notes FROM desk_watch WHERE topic=? ORDER BY slot DESC LIMIT 4",
                        (topic,)).fetchall()
-    recent = [dict(r) for r in db.execute("""SELECT topic,run_id,stage,article_id FROM (
-        SELECT topic,run_id,stage,json_extract(data,'$.article_id') AS article_id,updated_at
-        FROM desk_runs WHERE topic=? ORDER BY updated_at DESC LIMIT 4)""", (topic,))]
+    # desk_runs.stage records the handoff. The worker settles the linked job
+    # independently. Use the same projection as get, including for ended jobs.
+    by_id = {r["run_id"]: r for r in current}
+    recent = []
+    for (rid,) in db.execute("""SELECT run_id FROM desk_runs WHERE topic=?
+                                 ORDER BY updated_at DESC LIMIT 4""", (topic,)):
+        run = by_id.get(rid) or read_run(db, rid, topic, now)
+        recent.append({key: run[key] for key in ("topic", "run_id", "stage", "article_id",
+                                                 "failure_code", "failure_detail", "retry_advice") if key in run})
     return dict(**inherited(db, topic), route=choice, quota_until=until, model=c.config.route(EDITOR).model,
                 transport=c.config.transport(EDITOR), worker=c.worker_status()["phase"],
                 active_job=c.ledger._blocking_job_id(db, EDITOR), now=now, recent=recent,
