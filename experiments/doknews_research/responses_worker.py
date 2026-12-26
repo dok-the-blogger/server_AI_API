@@ -63,7 +63,20 @@ def observe(path, doc):
     pilot.update_receipt(path, **metrics(doc))
     proof = dict(source="responses", id=rid, status=status)
     if status != "completed":
-        return terminal(path, (doc.get("error") or {}).get("code") or status, **proof)
+        error = doc.get("error") or {}
+        code = error.get("code") or status
+        if status == "failed" and code == "invalid_request_error":
+            # Keep only positive, bounded diagnostics. Neither raw text nor tool
+            # arguments belong in the ledger or in the editorial context.
+            message = error.get("message")
+            if isinstance(message, str) and re.match(
+                    r"^\s*(?:(?:your|the|this)\s+)?request\s+(?:(?:was|is|has been)\s+)?blocked\b",
+                    message[:256], re.IGNORECASE):
+                proof["detail"] = "request_blocked"
+            if any(item.get("type") == "web_search_call" and item.get("status") == "incomplete"
+                   for item in doc.get("output") or []):
+                proof["web_search_incomplete"] = True
+        return terminal(path, code, **proof)
     if doc.get("model") != "gpt-6-luna" or doc.get("service_tier") not in (None, "default"):
         return terminal(path, "unexpected_model_or_tier", **proof)
     messages = [m for m in doc.get("output") or [] if m.get("type") == "message"

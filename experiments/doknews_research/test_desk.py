@@ -118,6 +118,7 @@ class DeskTests(unittest.TestCase):
         self.assertNotIn("environment", self.r.params)
         self.assertEqual(self.controller.status(run["job_id"])["receipt"]["web_requests"], 0)
         self.assertEqual(self.controller.result(run["job_id"])["dossier_markdown"], "Проверка источника.")
+        self.assertEqual(self.cmd("view")["recent"][0]["stage"], "ready")
         new = self.begin("AI", "another")["run"]
         self.assertEqual(self.execute(new)["status"], "completed")
         self.assertEqual(self.sessions.creates, 1)
@@ -141,12 +142,61 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(self.r.posts, 1)
         self.assertEqual(self.cmd("view")["route"], "server_api")
         self.assertEqual(self.cmd("view")["active_job"], job["job_id"])
+        self.assertEqual(self.cmd("view")["recent"][0]["stage"], "research")
+
+    def invalid_response(self, message):
+        run = self.begin(rid=self.key)["run"]
+        self.r.mode = "interrupt"
+        with patch.object(runner.responses_worker.time, "sleep"):
+            job = self.execute(run)
+        self.assertNotEqual(job["status"], "completed")
+        record = self.r.record("failed")
+        record.update(error={"code": "invalid_request_error", "message": message}, usage=None,
+                      output=[{"id": "one", "type": "web_search_call", "status": "completed",
+                               "action": {"type": "open_page"}},
+                              {"id": "two", "type": "web_search_call", "status": "completed",
+                               "action": {"type": "search"}},
+                              {"id": "three", "type": "web_search_call", "status": "incomplete"}])
+        with patch.object(self.r, "retrieve", return_value=record) as retrieve:
+            final = runner.reconcile_job(self.cfg, self.ledger, job, client_factory=self.factory)
+        retrieve.assert_called_once_with("resp_test")
+        self.assertEqual(final["status"], "failed")
+        return run, final
+
+    def test_blocked_response_does_not_leave_phantom_research(self):
+        run, job = self.invalid_response("Your request was blocked. PRIVATE-DIAGNOSTIC")
+        self.assertFalse(job["usage_limit_verified"])
+        self.assertTrue(job["response_settled"])
+        view = self.cmd("view")
+        detail = self.cmd("get", run_id=run["run_id"])["run"]
+        self.assertEqual(view["runs"], [])
+        self.assertIsNone(view["active_job"])
+        self.assertEqual(view["route"], "server_api")
+        for card in (view["recent"][0], detail):
+            self.assertEqual(card["stage"], "failed")
+            self.assertEqual(card["failure_code"], "invalid_request_error")
+            self.assertEqual(card["failure_detail"], "request_blocked")
+            self.assertEqual(card["retry_advice"], "do_not_repeat")
+        self.assertTrue(job["receipt"]["response_proof"]["web_search_incomplete"])
+        self.assertNotIn("PRIVATE-DIAGNOSTIC", str((job, view, detail)))
+        self.assertTrue(self.begin(rid=self.key)["replayed"])
+        self.assertEqual(self.r.posts, 1)
+        self.assertEqual(self.begin("AI", "other")["run"]["stage"], "research")
+
+    def test_generic_invalid_request_is_not_a_confirmed_block(self):
+        run, job = self.invalid_response("Invalid input. PRIVATE-DIAGNOSTIC")
+        detail = self.cmd("get", run_id=run["run_id"])["run"]
+        self.assertEqual(detail["failure_code"], "invalid_request_error")
+        self.assertNotIn("failure_detail", detail)
+        self.assertNotIn("failure_detail", self.cmd("view")["recent"][0])
+        self.assertNotIn("PRIVATE-DIAGNOSTIC", str(job))
 
     def test_verified_quota_switches_and_expires(self):
         self.r.mode = "failed"
         run = self.begin()["run"]
         self.assertTrue(self.execute(run)["usage_limit_verified"])
         self.assertEqual(self.cmd("get", run_id=run["run_id"])["run"]["stage"], "local")
+        self.assertEqual(self.cmd("view")["recent"][0]["stage"], "local")
         self.assertEqual(self.begin("anime", "two")["run"]["route"], "chatgpt")
         self.assertEqual(self.cmd("view")["route"], "chatgpt")
         with self.ledger._connect(write=True) as db:
