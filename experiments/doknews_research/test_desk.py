@@ -357,3 +357,112 @@ class DeskTests(unittest.TestCase):
         with self.ledger._connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM desk_parts").fetchone()[0], 0)
         self.assertEqual(self.cmd("get", run_id=args["run_id"])["run"]["rev"], 3)
+
+    def seed_recovery(self):
+        # Use actual settled jobs so that stored research and projected stages differ.
+        failed, _ = self.invalid_response("Your request was blocked.")
+        self.r.mode = "completed"
+        complete = self.begin("AI", "other")["run"]
+        self.assertEqual(self.execute(complete)["status"], "completed")
+        start = desk.timestamp("2026-01-01T00:00:00Z")
+        stages = (["research", "ready", "draft_pending", "publish_pending"] +
+                  ["research"] * 40 + ["draft"] * 10)
+        expected = {}
+        with self.ledger._connect(write=True) as db:
+            for i, stage in enumerate(stages):
+                rid = identifier()
+                slot = (start + timedelta(hours=i)).isoformat()
+                job = None
+                data = dict(events=[rid], signals=[dict(title="fixture")])
+                if stage == "research":
+                    job = (failed if i else complete)["job_id"]
+                if stage == "ready":
+                    data["dossier"] = "saved offline"
+                if stage == "draft_pending":
+                    data["pending"] = dict(operation_id=identifier(), state="draft",
+                                           title="fixture", body_text="saved text")
+                if stage == "publish_pending":
+                    data.update(article_id="slug", version=1, short_id=1)
+                    data["pending"] = dict(operation_id=identifier(), state="published",
+                                           article_id="slug", expected_version=1)
+                db.execute("INSERT INTO desk_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (rid, "anime", slot, self.owner, 3, stage, job,
+                            "server_api" if job else "chatgpt", desk.json_bytes(data).decode(), slot))
+                if i < 4:
+                    expected[rid] = (stage if i else "ready", job, data)
+                if stage == "draft":
+                    db.execute("INSERT INTO desk_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                               (identifier(), "bio", slot, "", 1, stage, None, "chatgpt",
+                                desk.json_bytes(data).decode(), slot))
+        return expected
+
+    def test_recovery_pages(self):
+        expected = self.seed_recovery()
+        with self.ledger._connect() as db:
+            original = list(db.iterdump())
+        posts = self.r.posts
+        ordinary = self.cmd("view", "anime")
+        self.assertNotIn("next_before_slot", ordinary)
+        self.assertEqual([r["stage"] for r in ordinary["runs"]], ["draft"] * 10)
+        page = self.cmd("view", "bio", recovery=True)
+        self.assertEqual(len(page["runs"]), 10)
+        self.assertIsNone(page["next_before_slot"])
+        cursors, pointers, sizes = [], {}, []
+        for _ in range(7):
+            args = {"before_slot": cursors[-1]} if cursors else {}
+            page = self.cmd("view", "anime", recovery=True, **args)
+            self.assertTrue(page["ok"])
+            sizes.append(len(page["runs"]))
+            for r in page["runs"]:
+                self.assertNotIn(r["run_id"], pointers)
+                self.assertEqual(set(r), {"run_id", "job_id", "slot", "stage", "rev", "owner", "claimable"})
+                pointers[r["run_id"]] = r
+            cursor = page["next_before_slot"]
+            if cursor is None:
+                break
+            self.assertNotIn(cursor, cursors)
+            cursors.append(cursor)
+        self.assertEqual(sizes, [10, 0, 0, 0, 0, 4])
+        self.assertEqual(len(pointers), 14)
+        for rid, (stage, job, data) in expected.items():
+            self.assertTrue(pointers[rid]["claimable"])
+            detail = self.cmd("get", "anime", run_id=rid)["run"]
+            self.assertEqual(pointers[rid], {k: detail[k] for k in pointers[rid]})
+            self.assertEqual((detail["stage"], detail["job_id"], detail["data"]), (stage, job, data))
+            self.assertFalse(self.cmd("get", "bio", run_id=rid)["ok"])
+        with self.ledger._connect() as db:
+            self.assertEqual(list(db.iterdump()), original)
+        self.assertEqual(self.r.posts, posts)
+        for rid, (_, job, data) in expected.items():
+            result = self.cmd("claim", "anime", run_id=rid, owner=identifier(), rev=3)
+            self.assertTrue(result["ok"])
+            reread = self.cmd("get", "anime", run_id=rid)["run"]
+            self.assertEqual((reread["rev"], reread["job_id"], reread["data"]), (4, job, data))
+
+    def test_recovery_cursor_and_scope(self):
+        for bad in (None, 1, "garbage", "2026-02-30T00:00:00+00:00", "2026-01-01T12:30:00+00:00"):
+            self.assertEqual(self.cmd("view", recovery=True, before_slot=bad)["reason"],
+                             "invalid_before_slot")
+        self.assertFalse(self.cmd("view", recovery=1)["ok"])
+        self.assertFalse(self.cmd("view", before_slot="ignored")["ok"])
+        wrong = dict(schema_version=1, topic="media", task_id=desk.TASKS["AI"], op="view", recovery=True)
+        res = self.submit(dict(consumer=desk.DESK, request_id=identifier(), snapshot=wrong))
+        self.assertEqual(res.json()["desk"]["reason"], "wrong_task_or_topic")
+        self.assertEqual(self.cmd("view", "media", recovery=True)["runs"], [])
+
+    def test_recovery_owner_race(self):
+        from concurrent.futures import ThreadPoolExecutor
+        run = self.begin()["run"]
+        self.execute(run)
+        row = self.cmd("view", recovery=True)["runs"][0]
+        self.assertFalse(row["claimable"])
+        args = dict(run_id=row["run_id"], rev=row["rev"])
+        self.assertEqual(self.cmd("claim", owner=identifier(), **args)["reason"], "owner_busy")
+        expires = (desk.timestamp(run["updated_at"]) + timedelta(minutes=25)).isoformat()
+        with patch.object(desk, "utc_now", return_value=expires):
+            self.assertTrue(self.cmd("view", recovery=True)["runs"][0]["claimable"])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda owner: self.cmd("claim", owner=owner, **args),
+                                        [identifier(), identifier()]))
+        self.assertEqual(sorted(r.get("reason", "ok") for r in results), ["ok", "stale_revision"])
+        self.assertEqual(self.cmd("get", run_id=row["run_id"])["run"]["rev"], row["rev"] + 1)

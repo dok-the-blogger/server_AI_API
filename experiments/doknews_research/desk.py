@@ -204,6 +204,34 @@ def carry(db, cmd):
                (topic, json.dumps(cursors(cmd["rotation"])), json_bytes(pending).decode()))
     return inherited(db, topic)
 
+
+def recovery_page(db, cmd, now):
+    topic = cmd["topic"]
+    query = """SELECT run_id,slot FROM desk_runs
+               WHERE topic=? AND stage NOT IN ('published','skipped')"""
+    params = [topic]
+    if "before_slot" in cmd:
+        before = cmd["before_slot"]
+        require(isinstance(before, str) and
+                re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00[+]00:00", before),
+                "invalid_before_slot")
+        try:
+            timestamp(before)
+        except ResearchError:
+            raise Invalid("invalid_before_slot") from None
+        query += " AND slot < ?"
+        params.append(before)
+    rows = db.execute(query + " ORDER BY slot DESC LIMIT 11", params).fetchall()
+    # Advance over examined slots even when every linked job projected to failed.
+    runs = []
+    for row in rows[:10]:
+        run = read_run(db, row["run_id"], topic, now)
+        if run["stage"] in STATES:
+            runs.append({k: run[k] for k in ("run_id", "job_id", "slot", "stage",
+                                               "rev", "owner", "claimable")})
+    return dict(runs=runs, next_before_slot=rows[9]["slot"] if len(rows) > 10 else None)
+
+
 def overview(c, db, topic, now):
     choice, until = route(db, now)
     rows = db.execute("""SELECT run_id FROM desk_runs WHERE topic=? AND stage NOT IN ('published','skipped')
@@ -368,6 +396,11 @@ def command(c, db, rid, cmd, now):
     if op == "carry":
         return carry(db, cmd)
     if op == "view":
+        recovery = cmd.get("recovery", False)
+        require(type(recovery) is bool, "invalid_recovery")
+        if recovery:
+            return recovery_page(db, cmd, now)
+        require("before_slot" not in cmd, "invalid_before_slot")
         return overview(c, db, topic, now)
     if op == "get":
         return dict(run=read_run(db, identifier(cmd.get("run_id")), topic, now, True))
