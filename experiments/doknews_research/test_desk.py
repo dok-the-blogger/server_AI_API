@@ -226,9 +226,17 @@ class DeskTests(unittest.TestCase):
         self.assertIsNone(self.cmd("view")["active_job"])
         self.assertEqual(self.cmd("view")["route"], "server_api")
 
-    def test_unknown_article_write_survives_new_owner_without_locking_newsroom(self):
+    def legacy_ready(self):
+        # Before desk reviews existed these runs had no check_draft marker.
         run = self.begin()["run"]
         self.execute(run)
+        with self.ledger._connect(write=True) as db:
+            db.execute("UPDATE desk_runs SET data=json_remove(data,'$.check_draft') WHERE run_id=?",
+                       (run["run_id"],))
+        return run
+
+    def test_unknown_article_write_survives_new_owner_without_locking_newsroom(self):
+        run = self.legacy_ready()
         rid = run["run_id"]
         args = dict(owner=self.owner, run_id=rid)
         operation = identifier()
@@ -293,8 +301,7 @@ class DeskTests(unittest.TestCase):
         self.assertTrue(self.begin(event="independent")["ok"])
 
     def poster_target(self):
-        run = self.begin()["run"]
-        self.execute(run)
+        run = self.legacy_ready()
         args = dict(owner=self.owner, run_id=run["run_id"])
         draft = dict(title="Draft", body_text="Test", operation_id=identifier(), state="draft")
         self.assertTrue(self.cmd("save", **args, rev=1, stage="draft_pending", payload=draft)["ok"])

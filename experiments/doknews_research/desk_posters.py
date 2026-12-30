@@ -103,7 +103,7 @@ def fetch(controller, operation, article, version):
         return None
     with controller.ledger._connect(write=False) as db:
         row = db.execute("""SELECT p.*, r.data, r.stage FROM desk_posters p
-          JOIN desk_runs r ON r.run_id=p.run_id JOIN desk_writes w ON w.run_id=p.run_id
+          JOIN desk_articles r ON r.run_id=p.run_id JOIN desk_writes w ON w.run_id=r.parent_id
           AND w.operation_id=p.operation_id WHERE p.operation_id=? AND p.version=?
           AND p.expires>? AND p.digest IS NOT NULL""", (operation, version, utc_now())).fetchone()
         if not row:
