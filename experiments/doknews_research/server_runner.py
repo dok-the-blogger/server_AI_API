@@ -22,11 +22,12 @@ if not __package__:
     import launcher
     import responses_worker
     import desk_reviews
+    import tv_edition
     from server_config import (EDITOR, ResearchError, ServerConfig, ensure_state, json_bytes,
                                load_config, read_private_json, utc_now, validate_snapshot)
     from signal_ledger import Ledger, LedgerError
 else:
-    from . import pilot, launcher, responses_worker, desk_reviews
+    from . import pilot, launcher, responses_worker, desk_reviews, tv_edition
     from .server_config import (EDITOR, ResearchError, ServerConfig, ensure_state, json_bytes,
                                 load_config, read_private_json, utc_now, validate_snapshot)
     from .signal_ledger import Ledger, LedgerError
@@ -339,6 +340,7 @@ def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
         try:
             validate_runtime(cfg)
             ledger = Ledger(cfg.db_path)
+            tv_edition.initialize(ledger)
             reviews = EDITOR in cfg.consumers
             if reviews:
                 desk_reviews.initialize(ledger)
@@ -371,6 +373,12 @@ def worker(cfg: ServerConfig, *, once=False, stop_event=None) -> int:
                         emit_monitor("REVIEW", status="storage_unavailable")
                     if stop_requested.is_set():
                         raise KeyboardInterrupt()
+                try:
+                    tv_edition.process_next(ledger)
+                except LedgerError:
+                    emit_monitor("TV", status="storage_unavailable")
+                if stop_requested.is_set():
+                    raise KeyboardInterrupt()
                 job = ledger.next_queued()
                 if job is None:
                     heartbeat.update("idle")

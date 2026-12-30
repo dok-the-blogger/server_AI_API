@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import uuid
 
+from . import tv_edition
 from .server_config import (EDITOR, LUNA, MAX_DOSSIER_BYTES, ResearchError, ServerConfig, SnapshotRejected,
                             ensure_state, read_private_json, timestamp,
                             validate_snapshot)
@@ -44,6 +45,7 @@ class Controller:
         from .desk import schema
         with self.ledger._connect(write=True) as db:
             schema(db)
+            tv_edition.schema(db)
 
     def worker_status(self) -> dict:
         try:
@@ -62,10 +64,11 @@ class Controller:
             return {"phase": "unavailable", "fresh": False, "ready": False}
 
     def readiness(self, consumer: str) -> dict:
-        if consumer not in self.config.consumers:
+        if consumer != tv_edition.CONSUMER and consumer not in self.config.consumers:
             raise ResearchError("consumer_not_configured", "This research consumer is not configured.", 422)
         worker = self.worker_status()
-        blocker = self.ledger.blocking_job_id(consumer)
+        blocker = (tv_edition.blocking_job_id(self.ledger) if consumer == tv_edition.CONSUMER
+                   else self.ledger.blocking_job_id(consumer))
         if not self.config.api_enabled:
             reason = "research_disabled"
         elif not worker["ready"]:
@@ -155,6 +158,8 @@ class Controller:
             raise ResearchError("invalid_request", "Supply only request_id, consumer and snapshot.", 422)
         request_id = checked_uuid(body["request_id"])
         consumer, snapshot = body["consumer"], body["snapshot"]
+        if consumer == tv_edition.CONSUMER:
+            return tv_edition.submit(self, request_id, snapshot)
         if consumer == "doknews-desk-v1":
             from .desk import dispatch
             return dispatch(self, request_id, snapshot)
@@ -194,14 +199,14 @@ class Controller:
                     pass
             return result
         except LedgerError:
-            raise ResearchError("job_not_found", "Research job does not exist.", 404) from None
+            return tv_edition.read(self.ledger, job_id)
 
     def result(self, job_id: str) -> dict:
         checked_uuid(job_id)
         try:
             job = self.ledger.get_job(job_id)
         except LedgerError:
-            raise ResearchError("job_not_found", "Research job does not exist.", 404) from None
+            return tv_edition.read(self.ledger, job_id, result=True)
         if job["status"] != "completed":
             raise ResearchError("result_not_ready", "This research job has no verified final dossier.", 409)
         root = self._run_path(job)
