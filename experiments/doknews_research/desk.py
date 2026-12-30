@@ -3,9 +3,9 @@ from datetime import timedelta
 import hashlib
 import json
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from . import desk_posters
+from . import desk_posters, desk_reviews, desk_threads
 from .server_config import EDITOR, SECRET, ResearchError, json_bytes, timestamp, utc_now, validate_snapshot
 from .signal_ledger import InvalidSnapshot, LedgerBusy
 
@@ -53,6 +53,8 @@ def identifier(s):
 
 def schema(db):
     desk_posters.schema(db)
+    desk_reviews.schema(db)
+    desk_threads.schema(db)
     # Separate additive tables. Old jobs always retain their original receipts.
     db.execute("""CREATE TABLE IF NOT EXISTS desk_legacy (
         topic TEXT PRIMARY KEY, rotation TEXT NOT NULL, pending TEXT NOT NULL)""")
@@ -70,6 +72,14 @@ def schema(db):
         op TEXT NOT NULL, updated_at TEXT NOT NULL, command TEXT NOT NULL, reply TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS desk_writes (
         operation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES desk_runs(run_id))""")
+    # Keep the original unique admission per slot and foreign keys intact.
+    db.execute("""CREATE TABLE IF NOT EXISTS desk_siblings (
+        run_id TEXT PRIMARY KEY, topic TEXT NOT NULL, slot TEXT NOT NULL, owner TEXT NOT NULL,
+        rev INTEGER NOT NULL, stage TEXT NOT NULL, job_id TEXT REFERENCES jobs(job_id),
+        route TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL,
+        parent_id TEXT NOT NULL REFERENCES desk_runs(run_id))""")
+    db.execute("""CREATE VIEW IF NOT EXISTS desk_articles AS
+        SELECT *,run_id AS parent_id FROM desk_runs UNION ALL SELECT * FROM desk_siblings""")
 
 
 def route(db, now):
@@ -82,7 +92,7 @@ def route(db, now):
 
 
 def read_run(db, rid, topic, now, full=False):
-    row = db.execute("SELECT * FROM desk_runs WHERE run_id=? AND topic=?", (rid, topic)).fetchone()
+    row = db.execute("SELECT * FROM desk_articles WHERE run_id=? AND topic=?", (rid, topic)).fetchone()
     require(row, "run_not_found")
     r = dict(row)
     data = json.loads(r.pop("data"))
@@ -114,6 +124,7 @@ def read_run(db, rid, topic, now, full=False):
              article_id=data.get("article_id"))
     if full:
         r["data"] = data
+        r["review"] = desk_reviews.latest(db, rid, include_text=r["stage"] == "ready")
         if r["stage"] == "draft":
             r["poster_transport"] = dict(op="poster", max_bytes=desk_posters.MAX_BYTES,
                 base64_chars=desk_posters.PART, expiry_hours=6, fields=[
@@ -207,7 +218,7 @@ def carry(db, cmd):
 
 def recovery_page(db, cmd, now):
     topic = cmd["topic"]
-    query = """SELECT run_id,slot FROM desk_runs
+    query = """SELECT DISTINCT slot FROM desk_articles
                WHERE topic=? AND stage NOT IN ('published','skipped')"""
     params = [topic]
     if "before_slot" in cmd:
@@ -224,7 +235,10 @@ def recovery_page(db, cmd, now):
     rows = db.execute(query + " ORDER BY slot DESC LIMIT 11", params).fetchall()
     # Advance over examined slots even when every linked job projected to failed.
     runs = []
-    for row in rows[:10]:
+    for row in db.execute("""SELECT run_id FROM desk_articles WHERE topic=? AND slot IN ("""
+                          + query + """ ORDER BY slot DESC LIMIT 10)
+                          AND stage NOT IN ('published','skipped') ORDER BY slot DESC,run_id""",
+                          [topic, *params]):
         run = read_run(db, row["run_id"], topic, now)
         if run["stage"] in STATES:
             runs.append({k: run[k] for k in ("run_id", "job_id", "slot", "stage",
@@ -234,7 +248,7 @@ def recovery_page(db, cmd, now):
 
 def overview(c, db, topic, now):
     choice, until = route(db, now)
-    rows = db.execute("""SELECT run_id FROM desk_runs WHERE topic=? AND stage NOT IN ('published','skipped')
+    rows = db.execute("""SELECT run_id FROM desk_articles WHERE topic=? AND stage NOT IN ('published','skipped')
                        ORDER BY updated_at DESC LIMIT 40""", (topic,)).fetchall()
     current = [read_run(db, row[0], topic, now) for row in rows]
     scans = db.execute("SELECT slot,notes FROM desk_watch WHERE topic=? ORDER BY slot DESC LIMIT 4",
@@ -243,7 +257,7 @@ def overview(c, db, topic, now):
     # independently. Use the same projection as get, including for ended jobs.
     by_id = {r["run_id"]: r for r in current}
     recent = []
-    for (rid,) in db.execute("""SELECT run_id FROM desk_runs WHERE topic=?
+    for (rid,) in db.execute("""SELECT run_id FROM desk_articles WHERE topic=?
                                  ORDER BY updated_at DESC LIMIT 4""", (topic,)):
         run = by_id.get(rid) or read_run(db, rid, topic, now)
         recent.append({key: run[key] for key in ("topic", "run_id", "stage", "article_id",
@@ -251,6 +265,7 @@ def overview(c, db, topic, now):
     return dict(**inherited(db, topic), route=choice, quota_until=until, model=c.config.route(EDITOR).model,
                 transport=c.config.transport(EDITOR), worker=c.worker_status()["phase"],
                 active_job=c.ledger._blocking_job_id(db, EDITOR), now=now, recent=recent,
+                due=desk_threads.due(db, topic, now),
                 runs=[r for r in current if r["stage"] != "failed"][:10],
                 backlog=[dict(slot=s[0], notes=json.loads(s[1])) for s in scans])
 
@@ -260,6 +275,8 @@ def start(c, db, rid, cmd, now):
     old = db.execute("SELECT run_id FROM desk_runs WHERE topic=? AND slot=?", (topic, slot)).fetchone()
     if old:
         return dict(ok=False, reason="slot_used", run_id=old[0])
+    require(not db.execute("SELECT 1 FROM desk_siblings WHERE run_id=?", (rid,)).fetchone(),
+            "request_conflict")
     packet = cmd.get("packet")
     require(isinstance(packet, dict) and set(packet) <= {
         "schema_version", "task", "captured_at", "coverage", "radar_signals",
@@ -284,11 +301,14 @@ def start(c, db, rid, cmd, now):
         if prev:
             linked = db.execute("SELECT topic FROM desk_runs WHERE run_id=?", (prev[0],)).fetchone()
             if read_run(db, prev[0], linked[0], now)["stage"] != "failed":
-                return dict(ok=False, reason="event_taken", run_id=prev[0], topic_owner=linked[0])
+                child = db.execute("""SELECT run_id FROM desk_siblings WHERE parent_id=?
+                                     AND json_extract(data,'$.events[0]')=?""", (prev[0], key)).fetchone()
+                return dict(ok=False, reason="event_taken", run_id=child[0] if child else prev[0],
+                            topic_owner=linked[0])
         if key not in events:
             events.append(key)
         brief.append({k: s[k] for k in ("signal_id", "version", "title", "source_url", "editorial_event_key")})
-    data = dict(events=events, signals=brief)
+    data = dict(events=events, signals=brief, check_draft=True)
     require(len(json_bytes(data)) < 14000, "reduce_signal_titles_or_urls")
     job_id, (choice, _) = None, route(db, now)
     if cmd.get("reuse_from"):
@@ -325,7 +345,29 @@ def start(c, db, rid, cmd, now):
     return dict(run=read_run(db, rid, topic, now))
 
 
-def change(db, cmd, now):
+def split(db, r, keys, now):
+    """Fan out only pre-reserved independent facts, never the research itself."""
+    parent, data = r["run_id"], r["data"]
+    require(r["topic"] in ("AI", "bio") and r["stage"] == "ready" and parent == r["parent_id"]
+            and not data.get("group") and not r["review"] and not data.get("last_operation_id"),
+            "cannot_split")
+    require(isinstance(keys, list) and 2 <= len(keys) <= 3 and
+            all(k in data["events"] for k in keys) and len(set(keys)) == len(keys), "invalid_event_keys")
+    ids = [parent] + [str(uuid4()) for _ in keys[1:]]
+    for rid, key in zip(ids, keys):
+        item = dict(data, events=[key], group=ids, check_draft=True,
+                    signals=[s for s in data["signals"] if s["editorial_event_key"] == key])
+        raw = json_bytes(item).decode()
+        if rid == parent:
+            db.execute("""UPDATE desk_runs SET data=?,stage='ready',rev=rev+1,updated_at=?
+                          WHERE run_id=?""", (raw, now, parent))
+        else:
+            db.execute("""INSERT INTO desk_siblings VALUES (?,?,?,?,1,'ready',?,?,?,?,?)""",
+                       (rid, r["topic"], r["slot"], r["owner"], r["job_id"], r["route"], raw, now, parent))
+    return dict(runs=[read_run(db, rid, r["topic"], now) for rid in ids])
+
+
+def change(c, db, request_id, cmd, now):
     rid, topic, owner = identifier(cmd.get("run_id")), cmd["topic"], identifier(cmd.get("owner"))
     r = read_run(db, rid, topic, now, True)
     rev, stage, data = r["rev"], r["stage"], r["data"]
@@ -335,6 +377,11 @@ def change(db, cmd, now):
         require(r["claimable"] or r["owner"] == owner, "owner_busy")
     else:
         require(owner == r["owner"], "claim_first")
+        if cmd["op"] == "split":
+            return split(db, r, cmd.get("event_keys"), now)
+        if cmd["op"] == "review":
+            require(stage == "ready", "review_before_draft")
+            return desk_reviews.submit(c, db, request_id, r, cmd, now)
         following = cmd.get("stage")
         require(following in STATES[stage] or (following == stage and cmd.get("park") is True),
                 "bad_transition")
@@ -351,9 +398,10 @@ def change(db, cmd, now):
                         payload.get("expected_version") == data["version"] and
                         payload.get("state") == "published", "wrong_publication_target")
                 desk_posters.bind(db, rid, payload, now)
+            desk_reviews.check(db, r, following, payload)
             require(not db.execute("SELECT 1 FROM desk_writes WHERE operation_id=?", (operation,)).fetchone(),
                     "operation_id_used")
-            db.execute("INSERT INTO desk_writes VALUES (?,?)", (operation, rid))
+            db.execute("INSERT INTO desk_writes VALUES (?,?)", (operation, r["parent_id"]))
             data["pending"] = payload
         elif following != stage and stage in ("draft_pending", "publish_pending"):
             require(cmd.get("operation_id") == data["pending"]["operation_id"], "wrong_operation")
@@ -376,11 +424,14 @@ def change(db, cmd, now):
         if following == "skipped" or cmd.get("park") is True:
             require(line(cmd.get("reason"), 900), "reason_required")
             owner = ""
+        if following == "skipped":
+            desk_reviews.cancel(db, rid, now)
         if line(cmd.get("reason"), 900):
             data["reason"] = cmd["reason"]
         stage = following
     require(len(json_bytes(data)) < 96000, "reduce_checkpoint")
-    changed = db.execute("""UPDATE desk_runs SET owner=?,rev=rev+1,stage=?,route=?,data=?,updated_at=?
+    table = "desk_runs" if rid == r["parent_id"] else "desk_siblings"
+    changed = db.execute(f"""UPDATE {table} SET owner=?,rev=rev+1,stage=?,route=?,data=?,updated_at=?
                             WHERE run_id=? AND rev=?""",
                          (owner, stage, r["route"], json_bytes(data).decode(), now, rid, rev))
     require(changed.rowcount == 1, "stale_revision")
@@ -413,11 +464,12 @@ def command(c, db, rid, cmd, now):
         require(not db.execute("SELECT 1 FROM desk_watch WHERE topic=? AND slot=?", (topic, slot)).fetchone(),
                 "watch_already_recorded")
         db.execute("INSERT INTO desk_watch VALUES (?,?,?)", (topic, slot, json_bytes(notes).decode()))
+        desk_threads.update(db, topic, notes, now)
         return dict(slot=slot)
     if op == "start":
         return start(c, db, rid, cmd, now)
-    if op in ("claim", "save"):
-        return change(db, cmd, now)
+    if op in ("claim", "save", "split", "review"):
+        return change(c, db, rid, cmd, now)
     raise Invalid("unknown_operation")
 
 
@@ -454,6 +506,8 @@ def dispatch(c, rid, cmd):
             if writing:
                 if op == "poster":
                     raw = json_bytes({k: v for k, v in cmd.items() if k != "chunk"})
+                if op == "review":
+                    raw = json_bytes({k: v for k, v in cmd.items() if k != "draft"})
                 db.execute("INSERT INTO desk_log VALUES (?,?,?,?,?,?,?)",
                            (rid, digest, topic, op, now, raw.decode(), json_bytes(response).decode()))
             return response
