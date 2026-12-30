@@ -17,12 +17,14 @@ from routers.classification import router as classification_router
 from routers.research import router as research_router
 from experiments.doknews_research.server_process import start_research, stop_research
 from experiments.doknews_research.server_config import ResearchError
+from experiments.doknews_research import tv_bridge
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     load_profiles()
     app.state.research_controller = None
     app.state.research_worker = None
+    tv_task = None
     app.state.research_service_token = settings.RESEARCH_API_TOKEN or settings.API_TOKEN
 
     if settings.GROK_API_KEY:
@@ -73,6 +75,7 @@ async def lifespan(app: FastAPI):
             providers=providers, model=settings.SUMMARIES_MODEL,
             timeout=settings.SUMMARIES_TIMEOUT_SECONDS,
         )
+        tv_task = tv_bridge.start(app.state.research_controller)
         if settings.GIGACHAT_CREDENTIALS:
             async with GigaChat(credentials=settings.GIGACHAT_CREDENTIALS, verify_ssl_certs=False) as client:
                 app.state.gigachat_client = client
@@ -81,6 +84,7 @@ async def lifespan(app: FastAPI):
             app.state.gigachat_client = None
             yield
     finally:
+        await tv_bridge.shutdown(tv_task)
         await stop_research(app.state.research_worker)
         if getattr(app.state, "jev_client", None) is not None:
             await app.state.jev_client.aclose()
