@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 import uuid
 
-from . import tv_edition
+from . import tv_bridge, tv_edition
 from .server_config import (EDITOR, LUNA, MAX_DOSSIER_BYTES, ResearchError, ServerConfig, SnapshotRejected,
                             ensure_state, read_private_json, timestamp,
                             validate_snapshot)
@@ -160,6 +160,8 @@ class Controller:
         consumer, snapshot = body["consumer"], body["snapshot"]
         if consumer == tv_edition.CONSUMER:
             return tv_edition.submit(self, request_id, snapshot)
+        if consumer == tv_bridge.DESK:
+            return tv_bridge.dispatch(request_id, snapshot)
         if consumer == "doknews-desk-v1":
             from .desk import dispatch
             return dispatch(self, request_id, snapshot)
